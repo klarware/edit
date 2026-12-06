@@ -1,4 +1,5 @@
 pub mod command;
+pub mod diag;
 pub mod editor;
 pub mod encoding;
 pub mod error;

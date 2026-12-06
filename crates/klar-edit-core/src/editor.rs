@@ -204,8 +204,30 @@ impl Editor {
     /// Open a file from disk with strict encoding validation.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
         let path = path.as_ref();
-        let bytes = std::fs::read(path)?;
-        Self::from_bytes(&bytes, Some(path.to_path_buf()))
+        let bytes = match std::fs::read(path) {
+            Ok(b) => b,
+            Err(e) => {
+                crate::diag::error(&format!("open read failed '{}': {e}", path.display()));
+                return Err(e.into());
+            }
+        };
+        match Self::from_bytes(&bytes, Some(path.to_path_buf())) {
+            Ok(ed) => {
+                crate::diag::info(&format!(
+                    "opened '{}' ({} bytes, {}, {}, {} lines)",
+                    path.display(),
+                    bytes.len(),
+                    ed.encoding.label(),
+                    ed.line_ending.label(),
+                    ed.len_lines()
+                ));
+                Ok(ed)
+            }
+            Err(e) => {
+                crate::diag::error(&format!("open decode failed '{}': {e}", path.display()));
+                Err(e)
+            }
+        }
     }
 
     /// Encode the current document using its active `Encoding`.
@@ -223,9 +245,19 @@ impl Editor {
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<(), CoreError> {
         let path = path.as_ref();
         let bytes = self.to_bytes();
-        atomic_write(path, &bytes)?;
+        if let Err(e) = atomic_write(path, &bytes) {
+            crate::diag::error(&format!("save failed '{}': {e}", path.display()));
+            return Err(e);
+        }
         self.path = Some(path.to_path_buf());
         self.saved_rev = self.current_rev;
+        crate::diag::info(&format!(
+            "saved '{}' ({} bytes, {}, {})",
+            path.display(),
+            bytes.len(),
+            self.encoding.label(),
+            self.line_ending.label()
+        ));
         Ok(())
     }
 

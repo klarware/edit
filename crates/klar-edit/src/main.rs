@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
-use klar_edit_core::{CoreError, Editor};
+use klar_edit_core::{CoreError, Editor, diag};
 
 #[cfg(target_os = "windows")]
 fn attach_parent_console_if_needed() {
@@ -38,6 +38,14 @@ struct Cli {
     #[arg(long)]
     tui: bool,
 
+    /// Disable diagnostic file logging
+    #[arg(long)]
+    no_log: bool,
+
+    /// Write diagnostic logs to a custom path
+    #[arg(long, value_name = "PATH")]
+    log: Option<PathBuf>,
+
     /// Optional file to open (or create on save)
     file: Option<PathBuf>,
 }
@@ -48,11 +56,27 @@ fn main() -> ExitCode {
 
     let cli = Cli::parse();
 
+    if !cli.no_log
+        && let Some(log_path) = cli.log.or_else(diag::default_log_path)
+    {
+        let _ = diag::init(&log_path);
+        diag::info(&format!(
+            "startup version={} mode={} os={}",
+            env!("CARGO_PKG_VERSION"),
+            if cli.tui { "tui" } else { "gui" },
+            std::env::consts::OS
+        ));
+    }
+
     let editor = match cli.file {
         Some(path) => match Editor::open(&path) {
             Ok(ed) => ed,
-            Err(CoreError::Io(e)) if e.kind() == ErrorKind::NotFound => Editor::with_path(path),
+            Err(CoreError::Io(e)) if e.kind() == ErrorKind::NotFound => {
+                diag::info(&format!("new file target '{}'", path.display()));
+                Editor::with_path(path)
+            }
             Err(e) => {
+                diag::error(&format!("startup open failed '{}': {e}", path.display()));
                 eprintln!("klar-edit: failed to open '{}': {e}", path.display());
                 return ExitCode::FAILURE;
             }
@@ -62,13 +86,16 @@ fn main() -> ExitCode {
 
     if cli.tui {
         if let Err(e) = klar_edit_tui::run(editor) {
+            diag::error(&format!("tui exited with error: {e}"));
             eprintln!("klar-edit (tui): {e}");
             return ExitCode::FAILURE;
         }
     } else if let Err(e) = klar_edit_gui::run(editor) {
+        diag::error(&format!("gui exited with error: {e}"));
         eprintln!("klar-edit (gui): {e}");
         return ExitCode::FAILURE;
     }
 
+    diag::info("clean exit");
     ExitCode::SUCCESS
 }
