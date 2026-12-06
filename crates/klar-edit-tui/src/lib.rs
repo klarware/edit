@@ -1043,6 +1043,208 @@ impl TuiApp {
             }
         }
     }
+    fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
+        let area = frame.area();
+        let total_lines = self.editor.len_lines().max(1);
+        let gutter_width = total_lines.to_string().len().max(3);
+        let viewport_height = area.height.saturating_sub(2) as usize;
+        let text_width = (area.width as usize).saturating_sub(gutter_width + 1);
+        let vrows = self.build_visual_rows(text_width);
+        self.update_scroll(&vrows, viewport_height, text_width);
+
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .constraints([
+                Constraint::Min(1),
+                Constraint::Length(1),
+                Constraint::Length(1),
+            ])
+            .split(area);
+
+        let visible_rows = chunks[0].height as usize;
+
+        let sel = self.editor.selection();
+        let sel_bounds = if sel.is_empty() {
+            None
+        } else {
+            Some((
+                self.editor.char_to_line_col(sel.start()),
+                self.editor.char_to_line_col(sel.end()),
+            ))
+        };
+
+        let search_matches: Vec<((usize, usize), (usize, usize))> = if !self.last_search.is_empty()
+        {
+            self.editor
+                .find_all(&self.last_search, false)
+                .into_iter()
+                .map(|m| {
+                    (
+                        self.editor.char_to_line_col(m.start),
+                        self.editor.char_to_line_col(m.end),
+                    )
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        let mut lines = Vec::with_capacity(visible_rows);
+        for screen_row in 0..visible_rows {
+            let vrow_idx = self.scroll_y + screen_row;
+            if let Some(vrow) = vrows.get(vrow_idx) {
+                let gutter = if vrow.is_first_segment {
+                    format!("{:>width$} ", vrow.line_idx + 1, width = gutter_width)
+                } else {
+                    format!("{:>width$} ", "", width = gutter_width)
+                };
+                let content = self.editor.line_display(vrow.line_idx).unwrap_or_default();
+                let chars: Vec<char> = content.chars().collect();
+
+                let (seg_start, seg_end) = if self.word_wrap {
+                    (
+                        vrow.start_col.min(chars.len()),
+                        vrow.end_col.min(chars.len()),
+                    )
+                } else {
+                    let s = self.scroll_x.min(chars.len());
+                    let e = (s + text_width).min(chars.len());
+                    (s, e)
+                };
+
+                let mut spans = vec![Span::styled(gutter, Style::default().fg(Color::DarkGray))];
+
+                let seg_len = seg_end.saturating_sub(seg_start);
+                let mut styles = vec![Style::default(); seg_len];
+
+                for &((ml, mc_start), (ml_end, mc_end)) in &search_matches {
+                    if vrow.line_idx >= ml && vrow.line_idx <= ml_end {
+                        let m_from = if vrow.line_idx == ml { mc_start } else { 0 };
+                        let m_to = if vrow.line_idx == ml_end {
+                            mc_end
+                        } else {
+                            chars.len()
+                        };
+                        let vis_from = m_from.max(seg_start).min(seg_end);
+                        let vis_to = m_to.max(vis_from).min(seg_end);
+                        for slot in &mut styles[(vis_from - seg_start)..(vis_to - seg_start)] {
+                            *slot = Style::default().bg(Color::Yellow).fg(Color::Black);
+                        }
+                    }
+                }
+
+                if let Some(((sl, sc), (el, ec))) = sel_bounds
+                    && vrow.line_idx >= sl
+                    && vrow.line_idx <= el
+                {
+                    let s_from = if vrow.line_idx == sl { sc } else { 0 };
+                    let s_to = if vrow.line_idx == el { ec } else { chars.len() };
+                    let vis_from = s_from.max(seg_start).min(seg_end);
+                    let vis_to = s_to.max(vis_from).min(seg_end);
+                    for slot in &mut styles[(vis_from - seg_start)..(vis_to - seg_start)] {
+                        *slot = Style::default().bg(Color::Blue).fg(Color::White);
+                    }
+                }
+
+                let mut i = 0;
+                while i < seg_len {
+                    let st = styles[i];
+                    let mut j = i + 1;
+                    while j < seg_len && styles[j] == st {
+                        j += 1;
+                    }
+                    let run: String = chars[seg_start + i..seg_start + j].iter().collect();
+                    spans.push(Span::styled(run, st));
+                    i = j;
+                }
+
+                lines.push(Line::from(spans));
+            } else {
+                lines.push(Line::from(Span::styled(
+                    format!("{:>width$} ", "~", width = gutter_width),
+                    Style::default().fg(Color::DarkGray),
+                )));
+            }
+        }
+
+        frame.render_widget(Paragraph::new(lines), chunks[0]);
+
+        let (cur_line, cur_col) = self.editor.cursor_line_col();
+        let file_name = self
+            .editor
+            .path()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "[No Name]".to_owned());
+        let dirty = if self.editor.is_dirty() { " [+]" } else { "" };
+        let pending = match (self.count_buf > 0, self.pending_key) {
+            (true, Some(k)) => format!(" [{}{k}]", self.count_buf),
+            (true, None) => format!(" [{}]", self.count_buf),
+            (false, Some(k)) => format!(" [{k}]"),
+            (false, None) => String::new(),
+        };
+        let status_left = format!(" {} | {file_name}{dirty}{pending}", self.mode.label());
+        let status_right = format!(
+            "{} | {} | {} | Ln {}, Col {} ",
+            if self.word_wrap { "Wrap" } else { "NoWrap" },
+            self.editor.encoding().label(),
+            self.editor.line_ending().label(),
+            cur_line + 1,
+            cur_col + 1
+        );
+        let width = chunks[1].width as usize;
+        let pad = width.saturating_sub(status_left.len() + status_right.len());
+        let status_line = format!("{status_left}{}{status_right}", " ".repeat(pad));
+        frame.render_widget(
+            Paragraph::new(status_line).style(
+                Style::default()
+                    .bg(Color::DarkGray)
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            chunks[1],
+        );
+
+        let bottom_text = match self.mode {
+            Mode::Command => format!(":{}", self.command_buf),
+            Mode::Search => {
+                let prefix = if self.search_backward { '?' } else { '/' };
+                format!("{prefix}{}", self.search_buf)
+            }
+            _ => self.status_msg.clone(),
+        };
+        frame.render_widget(Paragraph::new(bottom_text), chunks[2]);
+
+        match self.mode {
+            Mode::Command => {
+                let cx = (1 + self.command_buf.chars().count()) as u16;
+                frame.set_cursor_position((
+                    chunks[2].x + cx.min(chunks[2].width.saturating_sub(1)),
+                    chunks[2].y,
+                ));
+            }
+            Mode::Search => {
+                let cx = (1 + self.search_buf.chars().count()) as u16;
+                frame.set_cursor_position((
+                    chunks[2].x + cx.min(chunks[2].width.saturating_sub(1)),
+                    chunks[2].y,
+                ));
+            }
+            _ => {
+                let (cur_vrow, cur_vcol) = self.cursor_visual_pos(&vrows);
+                let screen_y = cur_vrow.saturating_sub(self.scroll_y) as u16;
+                let col_offset = if self.word_wrap {
+                    cur_vcol
+                } else {
+                    cur_vcol.saturating_sub(self.scroll_x)
+                };
+                let screen_x = (gutter_width + 1 + col_offset) as u16;
+                frame.set_cursor_position((
+                    chunks[0].x + screen_x.min(chunks[0].width.saturating_sub(1)),
+                    chunks[0].y + screen_y.min(chunks[0].height.saturating_sub(1)),
+                ));
+            }
+        }
+    }
 }
 
 /// Launch the Vim-style TUI frontend.
@@ -1073,209 +1275,8 @@ fn run_loop(
         let gutter_width = total_lines.to_string().len().max(3);
         let viewport_height = area.height.saturating_sub(2) as usize;
         let text_width = (area.width as usize).saturating_sub(gutter_width + 1);
-        let vrows = app.build_visual_rows(text_width);
-        app.update_scroll(&vrows, viewport_height, text_width);
 
-        terminal.draw(|frame| {
-            let chunks = Layout::default()
-                .direction(Direction::Vertical)
-                .constraints([
-                    Constraint::Min(1),
-                    Constraint::Length(1),
-                    Constraint::Length(1),
-                ])
-                .split(frame.area());
-
-            let visible_rows = chunks[0].height as usize;
-
-            let sel = app.editor.selection();
-            let sel_bounds = if sel.is_empty() {
-                None
-            } else {
-                Some((
-                    app.editor.char_to_line_col(sel.start()),
-                    app.editor.char_to_line_col(sel.end()),
-                ))
-            };
-
-            let search_matches: Vec<((usize, usize), (usize, usize))> =
-                if !app.last_search.is_empty() {
-                    app.editor
-                        .find_all(&app.last_search, false)
-                        .into_iter()
-                        .map(|m| {
-                            (
-                                app.editor.char_to_line_col(m.start),
-                                app.editor.char_to_line_col(m.end),
-                            )
-                        })
-                        .collect()
-                } else {
-                    Vec::new()
-                };
-
-            let mut lines = Vec::with_capacity(visible_rows);
-            for screen_row in 0..visible_rows {
-                let vrow_idx = app.scroll_y + screen_row;
-                if let Some(vrow) = vrows.get(vrow_idx) {
-                    let gutter = if vrow.is_first_segment {
-                        format!("{:>width$} ", vrow.line_idx + 1, width = gutter_width)
-                    } else {
-                        format!("{:>width$} ", "", width = gutter_width)
-                    };
-                    let content = app.editor.line_display(vrow.line_idx).unwrap_or_default();
-                    let chars: Vec<char> = content.chars().collect();
-
-                    let (seg_start, seg_end) = if app.word_wrap {
-                        (
-                            vrow.start_col.min(chars.len()),
-                            vrow.end_col.min(chars.len()),
-                        )
-                    } else {
-                        let s = app.scroll_x.min(chars.len());
-                        let e = (s + text_width).min(chars.len());
-                        (s, e)
-                    };
-
-                    let mut spans =
-                        vec![Span::styled(gutter, Style::default().fg(Color::DarkGray))];
-
-                    // Per-character styling for selection + search highlights
-                    let seg_len = seg_end.saturating_sub(seg_start);
-                    let mut styles = vec![Style::default(); seg_len];
-
-                    for &((ml, mc_start), (ml_end, mc_end)) in &search_matches {
-                        if vrow.line_idx >= ml && vrow.line_idx <= ml_end {
-                            let m_from = if vrow.line_idx == ml { mc_start } else { 0 };
-                            let m_to = if vrow.line_idx == ml_end {
-                                mc_end
-                            } else {
-                                chars.len()
-                            };
-                            let vis_from = m_from.max(seg_start).min(seg_end);
-                            let vis_to = m_to.max(vis_from).min(seg_end);
-                            for slot in &mut styles[(vis_from - seg_start)..(vis_to - seg_start)] {
-                                *slot = Style::default().bg(Color::Yellow).fg(Color::Black);
-                            }
-                        }
-                    }
-
-                    if let Some(((sl, sc), (el, ec))) = sel_bounds
-                        && vrow.line_idx >= sl
-                        && vrow.line_idx <= el
-                    {
-                        let s_from = if vrow.line_idx == sl { sc } else { 0 };
-                        let s_to = if vrow.line_idx == el { ec } else { chars.len() };
-                        let vis_from = s_from.max(seg_start).min(seg_end);
-                        let vis_to = s_to.max(vis_from).min(seg_end);
-                        for slot in &mut styles[(vis_from - seg_start)..(vis_to - seg_start)] {
-                            *slot = Style::default().bg(Color::Blue).fg(Color::White);
-                        }
-                    }
-
-                    // Coalesce adjacent chars with identical styles into spans
-                    let mut i = 0;
-                    while i < seg_len {
-                        let st = styles[i];
-                        let mut j = i + 1;
-                        while j < seg_len && styles[j] == st {
-                            j += 1;
-                        }
-                        let run: String = chars[seg_start + i..seg_start + j].iter().collect();
-                        spans.push(Span::styled(run, st));
-                        i = j;
-                    }
-
-                    lines.push(Line::from(spans));
-                } else {
-                    lines.push(Line::from(Span::styled(
-                        format!("{:>width$} ", "~", width = gutter_width),
-                        Style::default().fg(Color::DarkGray),
-                    )));
-                }
-            }
-
-            frame.render_widget(Paragraph::new(lines), chunks[0]);
-
-            // Status bar
-            let (cur_line, cur_col) = app.editor.cursor_line_col();
-            let file_name = app
-                .editor
-                .path()
-                .map(|p| p.display().to_string())
-                .unwrap_or_else(|| "[No Name]".to_owned());
-            let dirty = if app.editor.is_dirty() { " [+]" } else { "" };
-            let pending = match (app.count_buf > 0, app.pending_key) {
-                (true, Some(k)) => format!(" [{}{k}]", app.count_buf),
-                (true, None) => format!(" [{}]", app.count_buf),
-                (false, Some(k)) => format!(" [{k}]"),
-                (false, None) => String::new(),
-            };
-            let status_left = format!(" {} | {file_name}{dirty}{pending}", app.mode.label());
-            let status_right = format!(
-                "{} | {} | {} | Ln {}, Col {} ",
-                if app.word_wrap { "Wrap" } else { "NoWrap" },
-                app.editor.encoding().label(),
-                app.editor.line_ending().label(),
-                cur_line + 1,
-                cur_col + 1
-            );
-            let width = chunks[1].width as usize;
-            let pad = width.saturating_sub(status_left.len() + status_right.len());
-            let status_line = format!("{status_left}{}{status_right}", " ".repeat(pad));
-            frame.render_widget(
-                Paragraph::new(status_line).style(
-                    Style::default()
-                        .bg(Color::DarkGray)
-                        .fg(Color::White)
-                        .add_modifier(Modifier::BOLD),
-                ),
-                chunks[1],
-            );
-
-            // Command / search / message bar
-            let bottom_text = match app.mode {
-                Mode::Command => format!(":{}", app.command_buf),
-                Mode::Search => {
-                    let prefix = if app.search_backward { '?' } else { '/' };
-                    format!("{prefix}{}", app.search_buf)
-                }
-                _ => app.status_msg.clone(),
-            };
-            frame.render_widget(Paragraph::new(bottom_text), chunks[2]);
-
-            // Position terminal cursor
-            match app.mode {
-                Mode::Command => {
-                    let cx = (1 + app.command_buf.chars().count()) as u16;
-                    frame.set_cursor_position((
-                        chunks[2].x + cx.min(chunks[2].width.saturating_sub(1)),
-                        chunks[2].y,
-                    ));
-                }
-                Mode::Search => {
-                    let cx = (1 + app.search_buf.chars().count()) as u16;
-                    frame.set_cursor_position((
-                        chunks[2].x + cx.min(chunks[2].width.saturating_sub(1)),
-                        chunks[2].y,
-                    ));
-                }
-                _ => {
-                    let (cur_vrow, cur_vcol) = app.cursor_visual_pos(&vrows);
-                    let screen_y = cur_vrow.saturating_sub(app.scroll_y) as u16;
-                    let col_offset = if app.word_wrap {
-                        cur_vcol
-                    } else {
-                        cur_vcol.saturating_sub(app.scroll_x)
-                    };
-                    let screen_x = (gutter_width + 1 + col_offset) as u16;
-                    frame.set_cursor_position((
-                        chunks[0].x + screen_x.min(chunks[0].width.saturating_sub(1)),
-                        chunks[0].y + screen_y.min(chunks[0].height.saturating_sub(1)),
-                    ));
-                }
-            }
-        })?;
+        terminal.draw(|frame| app.draw(frame))?;
 
         if let Event::Key(key) = event::read()? {
             app.handle_key(key, viewport_height, text_width);
@@ -1437,5 +1438,55 @@ mod tests {
         type_chars(&mut app, "q!");
         press(&mut app, KeyCode::Enter);
         assert!(app.should_quit);
+    }
+
+    fn buffer_row(terminal: &Terminal<ratatui::backend::TestBackend>, row: u16) -> String {
+        let buf = terminal.backend().buffer();
+        (0..buf.area.width)
+            .map(|x| buf[(x, row)].symbol())
+            .collect::<String>()
+    }
+
+    #[test]
+    fn tui_test_backend_renders_gutter_text_status_and_cursor() {
+        let mut app = test_app("hello\nworld");
+        let backend = ratatui::backend::TestBackend::new(60, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+
+        terminal.draw(|f| app.draw(f)).unwrap();
+
+        assert!(buffer_row(&terminal, 0).starts_with("  1 hello"));
+        assert!(buffer_row(&terminal, 1).starts_with("  2 world"));
+        assert!(buffer_row(&terminal, 2).starts_with("  ~"));
+        let status = buffer_row(&terminal, 4);
+        assert!(status.contains("NORMAL"));
+        assert!(status.contains("Ln 1, Col 1"));
+        // Gutter is "  1 " (4 chars), so Col 1 starts at x=4, y=0
+        assert_eq!(terminal.get_cursor_position().unwrap(), (4, 0).into());
+    }
+
+    #[test]
+    fn tui_test_backend_renders_search_highlights_and_word_wrap() {
+        let mut app = test_app("alpha beta alpha gamma");
+        press(&mut app, KeyCode::Char('/'));
+        type_chars(&mut app, "alpha");
+        press(&mut app, KeyCode::Enter);
+        // Clear selection so search highlight (Yellow) is visible on both matches
+        press(&mut app, KeyCode::Esc);
+
+        // Enable word wrap in a narrow 16-col terminal (gutter=4, text_width=12)
+        press(&mut app, KeyCode::Char(':'));
+        type_chars(&mut app, "set wrap");
+        press(&mut app, KeyCode::Enter);
+
+        let backend = ratatui::backend::TestBackend::new(16, 6);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+
+        // First row starts with line number "  1 alpha" and second row is wrapped continuation ("    ...")
+        assert!(buffer_row(&terminal, 0).starts_with("  1 alpha"));
+        assert!(buffer_row(&terminal, 1).starts_with("    "));
+        // First char of "alpha" at x=4, y=0 has Yellow search highlight background
+        assert_eq!(terminal.backend().buffer()[(4, 0)].bg, Color::Yellow);
     }
 }

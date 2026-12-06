@@ -2052,6 +2052,30 @@ pub fn run(editor: Editor) -> iced::Result {
 mod tests {
     use super::*;
 
+    fn test_gui(text: &str) -> GuiApp {
+        let mut app = GuiApp::new(Editor::from_text(text));
+        app.clipboard = None;
+        app.char_width = 8.0;
+        app
+    }
+
+    fn key_msg(
+        key: Key,
+        physical_key: Physical,
+        modifiers: Modifiers,
+        text: Option<&str>,
+        captured: bool,
+    ) -> Message {
+        Message::KeyEvent {
+            modified_key: key.clone(),
+            key,
+            physical_key,
+            modifiers,
+            text: text.map(str::to_owned),
+            captured,
+        }
+    }
+
     #[test]
     fn tab_expansion_aligns_to_tab_stops() {
         let chars: Vec<char> = "\ta\tbc\tdef\t".chars().collect();
@@ -2068,5 +2092,129 @@ mod tests {
             let vcol = char_col_to_visual_col(&chars, char_col);
             assert_eq!(visual_col_to_char_col(&chars, vcol), char_col);
         }
+    }
+
+    #[test]
+    fn gui_unsaved_changes_modal_blocks_exit_and_typing() {
+        let mut app = test_gui("hello");
+        // Type '!' -> marks document dirty
+        let _ = app.update(key_msg(
+            Key::Character("!".into()),
+            Physical::Code(Code::Digit1),
+            Modifiers::SHIFT,
+            Some("!"),
+            false,
+        ));
+        assert_eq!(app.editor.text(), "!hello");
+        assert!(app.editor.is_dirty());
+
+        // Attempting to exit opens Unsaved Changes modal instead of exiting immediately
+        let _ = app.update(Message::ExitApp);
+        assert_eq!(app.pending_action, Some(PendingAction::Exit));
+
+        // Typing while modal is open must not edit the document
+        let _ = app.update(key_msg(
+            Key::Character("x".into()),
+            Physical::Code(Code::KeyX),
+            Modifiers::empty(),
+            Some("x"),
+            false,
+        ));
+        assert_eq!(app.editor.text(), "!hello");
+
+        // Escape cancels modal
+        let _ = app.update(key_msg(
+            Key::Named(Named::Escape),
+            Physical::Code(Code::Escape),
+            Modifiers::empty(),
+            None,
+            false,
+        ));
+        assert_eq!(app.pending_action, None);
+    }
+
+    #[test]
+    fn gui_shortcuts_follow_logical_layout_and_handle_goto_and_wrap() {
+        let mut app = test_gui("line1\nline2\nline3");
+
+        // Dvorak Ctrl+F: physical key is QWERTY Y, logical key is control code \x06
+        let _ = app.update(key_msg(
+            Key::Character("\x06".into()),
+            Physical::Code(Code::KeyY),
+            Modifiers::CTRL,
+            None,
+            false,
+        ));
+        assert!(app.find_open);
+        assert!(!app.replace_open);
+
+        // Escape closes Find even when text_input captured the key event
+        let _ = app.update(key_msg(
+            Key::Named(Named::Escape),
+            Physical::Code(Code::Escape),
+            Modifiers::empty(),
+            None,
+            true,
+        ));
+        assert!(!app.find_open);
+
+        // Alt+Z toggles word wrap
+        let _ = app.update(key_msg(
+            Key::Character("z".into()),
+            Physical::Code(Code::Slash),
+            Modifiers::ALT,
+            None,
+            false,
+        ));
+        assert!(app.word_wrap);
+
+        // Ctrl+G opens Go To Line, entering "3" and submitting jumps to line 3 (0-based 2)
+        let _ = app.update(key_msg(
+            Key::Character("g".into()),
+            Physical::Code(Code::KeyU),
+            Modifiers::CTRL,
+            None,
+            false,
+        ));
+        assert!(app.goto_open);
+        let _ = app.update(Message::GotoInputChanged("3".to_owned()));
+        let _ = app.update(Message::SubmitGoto);
+        assert!(!app.goto_open);
+        assert_eq!(app.editor.cursor_line_col(), (2, 0));
+    }
+
+    #[test]
+    fn gui_canvas_wrap_and_click_hit_testing_with_tabs() {
+        let editor = Editor::from_text("\thello world foo bar");
+        let canvas = EditorCanvas {
+            editor: &editor,
+            scroll_y: 0,
+            scroll_x: 0,
+            word_wrap: true,
+            shift_held: false,
+            font_size: 14.0,
+            line_height: 20.0,
+            char_width: 8.0,
+            highlight_query: None,
+        };
+        // Gutter = 3*8 + 20 = 44px; text area = 160 - 44 - 12 - 12 = 92px -> 11 cols/row
+        let bounds = Rectangle::new(Point::ORIGIN, Size::new(160.0, 200.0));
+        let rows = canvas.build_visual_rows(bounds);
+        assert!(
+            rows.len() >= 2,
+            "long line should wrap into multiple visual rows"
+        );
+        assert!(rows[0].is_first_segment);
+        assert!(!rows[1].is_first_segment);
+
+        // Clicking at visual column 4 (after the 4-space tab) maps to char_col 1 ('h')
+        let text_x = canvas.gutter_width() + 8.0;
+        let hit = canvas
+            .pos_to_line_col(
+                Point::new(text_x + 4.0 * 8.0, TEXT_PADDING_TOP + 2.0),
+                bounds,
+            )
+            .unwrap();
+        assert_eq!(hit, (0, 1));
     }
 }
