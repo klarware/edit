@@ -1,0 +1,27 @@
+[package]
+name = "klar-edit-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+arbitrary = { version = "1", features = ["derive"] }
+klar-edit-core = { path = "../crates/klar-edit-core", features = ["arbitrary"] }
+
+[[bin]]
+name = "editor_commands"
+path = "fuzz_targets/editor_commands.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "encoding_roundtrip"
+path = "fuzz_targets/encoding_roundtrip.rs"
+test = false
+doc = false
+bench = false

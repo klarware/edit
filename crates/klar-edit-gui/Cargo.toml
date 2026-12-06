@@ -1,0 +1,12 @@
+[package]
+name = "klar-edit-gui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Cross-platform iced GUI frontend for Klar Edit"
+
+[dependencies]
+klar-edit-core.workspace = true
+iced.workspace = true
+rfd.workspace = true
+arboard.workspace = true

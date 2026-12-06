@@ -1,0 +1,609 @@
+use std::ops::Range;
+use std::path::{Path, PathBuf};
+
+use ropey::Rope;
+
+use crate::command::{Command, Motion};
+use crate::encoding::{Encoding, LineEnding, decode_bytes, encode_text};
+use crate::error::CoreError;
+use crate::io::atomic_write;
+
+/// A cursor/selection represented by character indices into the document.
+/// When `anchor == head`, there is no active selection (just a caret at `head`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Selection {
+    pub anchor: usize,
+    pub head: usize,
+}
+
+impl Selection {
+    pub fn caret(pos: usize) -> Self {
+        Self {
+            anchor: pos,
+            head: pos,
+        }
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.anchor == self.head
+    }
+
+    pub fn start(self) -> usize {
+        self.anchor.min(self.head)
+    }
+
+    pub fn end(self) -> usize {
+        self.anchor.max(self.head)
+    }
+
+    pub fn range(self) -> Range<usize> {
+        self.start()..self.end()
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct EditEntry {
+    start_char: usize,
+    deleted: String,
+    inserted: String,
+    before_sel: Selection,
+    after_sel: Selection,
+    before_rev: u64,
+    after_rev: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CharClass {
+    Whitespace,
+    Word,
+    Punct,
+}
+
+pub(crate) fn char_class(c: char) -> CharClass {
+    if c.is_whitespace() {
+        CharClass::Whitespace
+    } else if c.is_alphanumeric() || c == '_' {
+        CharClass::Word
+    } else {
+        CharClass::Punct
+    }
+}
+
+pub(crate) fn is_line_break(c: char) -> bool {
+    matches!(
+        c,
+        '\n' | '\r' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// Core text editor state, completely independent of any GUI or TUI framework.
+#[derive(Debug, Clone)]
+pub struct Editor {
+    rope: Rope,
+    selection: Selection,
+    preferred_col: Option<usize>,
+    undo_stack: Vec<EditEntry>,
+    redo_stack: Vec<EditEntry>,
+    current_rev: u64,
+    next_rev: u64,
+    saved_rev: u64,
+    encoding: Encoding,
+    line_ending: LineEnding,
+    path: Option<PathBuf>,
+}
+
+impl Default for Editor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Editor {
+    pub fn new() -> Self {
+        Self {
+            rope: Rope::new(),
+            selection: Selection::caret(0),
+            preferred_col: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            current_rev: 0,
+            next_rev: 1,
+            saved_rev: 0,
+            encoding: Encoding::Utf8,
+            line_ending: LineEnding::os_default(),
+            path: None,
+        }
+    }
+
+    /// Create a new empty document associated with `path` (without touching disk until saved).
+    pub fn with_path(path: PathBuf) -> Self {
+        let mut ed = Self::new();
+        ed.path = Some(path);
+        ed
+    }
+
+    /// Construct an editor from an in-memory UTF-8 string (useful for tests/fuzzing).
+    pub fn from_text(text: &str) -> Self {
+        let cleaned: String = text.chars().filter(|&c| c != '\0').collect();
+        let line_ending = LineEnding::detect(&cleaned);
+        Self {
+            rope: Rope::from_str(&cleaned),
+            selection: Selection::caret(0),
+            preferred_col: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            current_rev: 0,
+            next_rev: 1,
+            saved_rev: 0,
+            encoding: Encoding::Utf8,
+            line_ending,
+            path: None,
+        }
+    }
+
+    /// Decode raw file bytes strictly and construct an editor preserving encoding & line endings.
+    pub fn from_bytes(bytes: &[u8], path: Option<PathBuf>) -> Result<Self, CoreError> {
+        let (text, encoding) = decode_bytes(bytes)?;
+        let line_ending = LineEnding::detect(&text);
+        Ok(Self {
+            rope: Rope::from_str(&text),
+            selection: Selection::caret(0),
+            preferred_col: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            current_rev: 0,
+            next_rev: 1,
+            saved_rev: 0,
+            encoding,
+            line_ending,
+            path,
+        })
+    }
+
+    /// Open a file from disk with strict encoding validation.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
+        let path = path.as_ref();
+        let bytes = std::fs::read(path)?;
+        Self::from_bytes(&bytes, Some(path.to_path_buf()))
+    }
+
+    /// Encode the current document using its active `Encoding`.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        encode_text(&self.text(), self.encoding)
+    }
+
+    /// Atomically save to the current file path.
+    pub fn save(&mut self) -> Result<(), CoreError> {
+        let path = self.path.clone().ok_or(CoreError::NoFilePath)?;
+        self.save_as(path)
+    }
+
+    /// Atomically save to `path` and update the document's associated path.
+    pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<(), CoreError> {
+        let path = path.as_ref();
+        let bytes = self.to_bytes();
+        atomic_write(path, &bytes)?;
+        self.path = Some(path.to_path_buf());
+        self.saved_rev = self.current_rev;
+        Ok(())
+    }
+
+    pub fn path(&self) -> Option<&Path> {
+        self.path.as_deref()
+    }
+
+    pub fn encoding(&self) -> Encoding {
+        self.encoding
+    }
+
+    pub fn set_encoding(&mut self, encoding: Encoding) {
+        if self.encoding != encoding {
+            self.encoding = encoding;
+            // Mark dirty by advancing revision outside undo stack? Keep simple:
+            // changing encoding marks file dirty until saved.
+            self.saved_rev = u64::MAX;
+        }
+    }
+
+    pub fn line_ending(&self) -> LineEnding {
+        self.line_ending
+    }
+
+    pub fn set_line_ending(&mut self, line_ending: LineEnding) {
+        self.line_ending = line_ending;
+    }
+
+    pub fn is_dirty(&self) -> bool {
+        self.current_rev != self.saved_rev
+    }
+
+    pub fn len_chars(&self) -> usize {
+        self.rope.len_chars()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rope.len_chars() == 0
+    }
+
+    pub fn len_lines(&self) -> usize {
+        self.rope.len_lines()
+    }
+
+    pub fn text(&self) -> String {
+        self.rope.to_string()
+    }
+
+    pub fn selection(&self) -> Selection {
+        self.selection
+    }
+
+    pub fn cursor(&self) -> usize {
+        self.selection.head
+    }
+
+    pub fn selected_text(&self) -> Option<String> {
+        if self.selection.is_empty() {
+            None
+        } else {
+            Some(self.rope.slice(self.selection.range()).to_string())
+        }
+    }
+
+    /// Return the 0-based `(line, col)` of the cursor head (in characters).
+    pub fn cursor_line_col(&self) -> (usize, usize) {
+        self.char_to_line_col(self.selection.head)
+    }
+
+    pub fn char_to_line_col(&self, char_idx: usize) -> (usize, usize) {
+        let idx = char_idx.min(self.rope.len_chars());
+        let line = self.rope.char_to_line(idx);
+        let line_start = self.rope.line_to_char(line);
+        (line, idx - line_start)
+    }
+
+    /// Return the display text of `line_idx` with any trailing line break stripped.
+    pub fn line_display(&self, line_idx: usize) -> Option<String> {
+        if line_idx >= self.rope.len_lines() {
+            return None;
+        }
+        let s = self.rope.line(line_idx).to_string();
+        Some(strip_trailing_line_break(&s).to_owned())
+    }
+
+    /// Character length of `line_idx` excluding any trailing line break.
+    pub fn line_display_len(&self, line_idx: usize) -> usize {
+        let line = self.rope.line(line_idx);
+        let mut len = line.len_chars();
+        if len >= 2 && line.char(len - 2) == '\r' && line.char(len - 1) == '\n' {
+            len -= 2;
+        } else if len >= 1 && is_line_break(line.char(len - 1)) {
+            len -= 1;
+        }
+        len
+    }
+
+    /// Apply a pure editing `Command`.
+    pub fn apply(&mut self, cmd: Command) {
+        match cmd {
+            Command::InsertChar(ch) => {
+                if ch == '\0' {
+                    return;
+                }
+                let mut buf = [0u8; 4];
+                let s = ch.encode_utf8(&mut buf);
+                self.replace_selection(s);
+            }
+            Command::InsertText(text) => {
+                let cleaned: String = text.chars().filter(|&c| c != '\0').collect();
+                if cleaned.is_empty() && self.selection.is_empty() {
+                    return;
+                }
+                if cleaned.is_empty() {
+                    return;
+                }
+                self.replace_selection(&cleaned);
+            }
+            Command::InsertNewline => {
+                let nl = self.line_ending.as_str();
+                self.replace_selection(nl);
+            }
+            Command::DeleteBackward => {
+                if !self.selection.is_empty() {
+                    self.delete_range(self.selection.range());
+                } else if self.selection.head > 0 {
+                    let start = self.step_left(self.selection.head);
+                    self.delete_range(start..self.selection.head);
+                }
+            }
+            Command::DeleteForward => {
+                if !self.selection.is_empty() {
+                    self.delete_range(self.selection.range());
+                } else if self.selection.head < self.rope.len_chars() {
+                    let end = self.step_right(self.selection.head);
+                    self.delete_range(self.selection.head..end);
+                }
+            }
+            Command::DeleteLine => {
+                let (line, _) = self.cursor_line_col();
+                let start = self.rope.line_to_char(line);
+                let end = if line + 1 < self.rope.len_lines() {
+                    self.rope.line_to_char(line + 1)
+                } else {
+                    self.rope.len_chars()
+                };
+                if start < end {
+                    self.delete_range(start..end);
+                }
+            }
+            Command::Move {
+                motion,
+                extend_selection,
+            } => {
+                self.apply_motion(motion, extend_selection);
+            }
+            Command::SelectAll => {
+                self.preferred_col = None;
+                self.selection = Selection {
+                    anchor: 0,
+                    head: self.rope.len_chars(),
+                };
+            }
+            Command::ClearSelection => {
+                self.preferred_col = None;
+                self.selection = Selection::caret(self.selection.head);
+            }
+            Command::Undo => {
+                self.undo();
+            }
+            Command::Redo => {
+                self.redo();
+            }
+        }
+    }
+
+    fn replace_selection(&mut self, text: &str) {
+        self.preferred_col = None;
+        let range = self.selection.range();
+        let before_sel = self.selection;
+        let deleted = self.rope.slice(range.clone()).to_string();
+        let start = range.start;
+
+        if !range.is_empty() {
+            self.rope.remove(range);
+        }
+        self.rope.insert(start, text);
+
+        let inserted_chars = text.chars().count();
+        let new_pos = start + inserted_chars;
+        let after_sel = Selection::caret(new_pos);
+
+        let before_rev = self.current_rev;
+        let after_rev = self.next_rev;
+        self.next_rev += 1;
+        self.current_rev = after_rev;
+        self.selection = after_sel;
+
+        self.undo_stack.push(EditEntry {
+            start_char: start,
+            deleted,
+            inserted: text.to_owned(),
+            before_sel,
+            after_sel,
+            before_rev,
+            after_rev,
+        });
+        self.redo_stack.clear();
+    }
+
+    fn delete_range(&mut self, range: Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        self.preferred_col = None;
+        let before_sel = self.selection;
+        let deleted = self.rope.slice(range.clone()).to_string();
+        let start = range.start;
+
+        self.rope.remove(range);
+
+        let after_sel = Selection::caret(start);
+        let before_rev = self.current_rev;
+        let after_rev = self.next_rev;
+        self.next_rev += 1;
+        self.current_rev = after_rev;
+        self.selection = after_sel;
+
+        self.undo_stack.push(EditEntry {
+            start_char: start,
+            deleted,
+            inserted: String::new(),
+            before_sel,
+            after_sel,
+            before_rev,
+            after_rev,
+        });
+        self.redo_stack.clear();
+    }
+
+    fn undo(&mut self) {
+        let Some(entry) = self.undo_stack.pop() else {
+            return;
+        };
+        self.preferred_col = None;
+        let inserted_chars = entry.inserted.chars().count();
+        if inserted_chars > 0 {
+            self.rope
+                .remove(entry.start_char..(entry.start_char + inserted_chars));
+        }
+        if !entry.deleted.is_empty() {
+            self.rope.insert(entry.start_char, &entry.deleted);
+        }
+        self.selection = entry.before_sel;
+        self.current_rev = entry.before_rev;
+        self.redo_stack.push(entry);
+    }
+
+    fn redo(&mut self) {
+        let Some(entry) = self.redo_stack.pop() else {
+            return;
+        };
+        self.preferred_col = None;
+        let deleted_chars = entry.deleted.chars().count();
+        if deleted_chars > 0 {
+            self.rope
+                .remove(entry.start_char..(entry.start_char + deleted_chars));
+        }
+        if !entry.inserted.is_empty() {
+            self.rope.insert(entry.start_char, &entry.inserted);
+        }
+        self.selection = entry.after_sel;
+        self.current_rev = entry.after_rev;
+        self.undo_stack.push(entry);
+    }
+
+    fn apply_motion(&mut self, motion: Motion, extend: bool) {
+        let is_vertical = matches!(
+            motion,
+            Motion::Up | Motion::Down | Motion::PageUp(_) | Motion::PageDown(_)
+        );
+        if !is_vertical {
+            self.preferred_col = None;
+        }
+
+        // Standard collapse behavior for Left/Right on an active selection
+        if !extend && !self.selection.is_empty() {
+            match motion {
+                Motion::Left => {
+                    self.selection = Selection::caret(self.selection.start());
+                    return;
+                }
+                Motion::Right => {
+                    self.selection = Selection::caret(self.selection.end());
+                    return;
+                }
+                _ => {}
+            }
+        }
+
+        let new_head = match motion {
+            Motion::Left => self.step_left(self.selection.head),
+            Motion::Right => self.step_right(self.selection.head),
+            Motion::Up => self.move_vertical(-1),
+            Motion::Down => self.move_vertical(1),
+            Motion::PageUp(n) => self.move_vertical(-(n.max(1) as isize)),
+            Motion::PageDown(n) => self.move_vertical(n.max(1) as isize),
+            Motion::LineStart => {
+                let (line, _) = self.cursor_line_col();
+                self.rope.line_to_char(line)
+            }
+            Motion::LineEnd => {
+                let (line, _) = self.cursor_line_col();
+                self.rope.line_to_char(line) + self.line_display_len(line)
+            }
+            Motion::WordLeft => self.word_left(self.selection.head),
+            Motion::WordRight => self.word_right(self.selection.head),
+            Motion::DocStart => 0,
+            Motion::DocEnd => self.rope.len_chars(),
+            Motion::LineCol { line, col } => {
+                let target_line = line.min(self.rope.len_lines().saturating_sub(1));
+                let target_col = col.min(self.line_display_len(target_line));
+                self.rope.line_to_char(target_line) + target_col
+            }
+        };
+
+        if extend {
+            self.selection.head = new_head;
+        } else {
+            self.selection = Selection::caret(new_head);
+        }
+    }
+
+    fn move_vertical(&mut self, delta: isize) -> usize {
+        let (cur_line, cur_col) = self.cursor_line_col();
+        let target_col = *self.preferred_col.get_or_insert(cur_col);
+        let max_line = self.rope.len_lines().saturating_sub(1);
+        let target_line = if delta < 0 {
+            cur_line.saturating_sub(delta.unsigned_abs())
+        } else {
+            (cur_line.saturating_add(delta as usize)).min(max_line)
+        };
+        let clamped_col = target_col.min(self.line_display_len(target_line));
+        self.rope.line_to_char(target_line) + clamped_col
+    }
+
+    fn step_left(&self, pos: usize) -> usize {
+        if pos == 0 {
+            return 0;
+        }
+        if pos >= 2 && self.rope.char(pos - 2) == '\r' && self.rope.char(pos - 1) == '\n' {
+            pos - 2
+        } else {
+            pos - 1
+        }
+    }
+
+    fn step_right(&self, pos: usize) -> usize {
+        let len = self.rope.len_chars();
+        if pos >= len {
+            return len;
+        }
+        if pos + 1 < len && self.rope.char(pos) == '\r' && self.rope.char(pos + 1) == '\n' {
+            pos + 2
+        } else {
+            pos + 1
+        }
+    }
+
+    fn word_left(&self, mut pos: usize) -> usize {
+        while pos > 0 {
+            let prev = self.step_left(pos);
+            if char_class(self.rope.char(prev)) == CharClass::Whitespace {
+                pos = prev;
+            } else {
+                break;
+            }
+        }
+        if pos == 0 {
+            return 0;
+        }
+        let target_class = char_class(self.rope.char(self.step_left(pos)));
+        while pos > 0 {
+            let prev = self.step_left(pos);
+            if char_class(self.rope.char(prev)) == target_class {
+                pos = prev;
+            } else {
+                break;
+            }
+        }
+        pos
+    }
+
+    fn word_right(&self, mut pos: usize) -> usize {
+        let len = self.rope.len_chars();
+        if pos >= len {
+            return len;
+        }
+        let start_class = char_class(self.rope.char(pos));
+        if start_class != CharClass::Whitespace {
+            while pos < len && char_class(self.rope.char(pos)) == start_class {
+                pos = self.step_right(pos);
+            }
+        }
+        while pos < len && char_class(self.rope.char(pos)) == CharClass::Whitespace {
+            pos = self.step_right(pos);
+        }
+        pos
+    }
+}
+
+pub(crate) fn strip_trailing_line_break(s: &str) -> &str {
+    if let Some(stripped) = s.strip_suffix("\r\n") {
+        return stripped;
+    }
+    if let Some(last) = s.chars().next_back()
+        && is_line_break(last)
+    {
+        return &s[..s.len() - last.len_utf8()];
+    }
+    s
+}

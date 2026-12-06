@@ -1,0 +1,12 @@
+[package]
+name = "klar-edit-tui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Vim-style terminal UI frontend for Klar Edit"
+
+[dependencies]
+klar-edit-core.workspace = true
+ratatui.workspace = true
+crossterm.workspace = true
+arboard.workspace = true
