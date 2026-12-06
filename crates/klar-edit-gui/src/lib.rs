@@ -671,14 +671,21 @@ impl GuiApp {
     }
 
     fn max_visual_line_len(&self) -> usize {
-        (0..self.editor.len_lines())
+        let bounds = self.canvas_bounds();
+        let canvas = self.editor_canvas();
+        let vis_rows = canvas.visible_rows(bounds);
+        let vis_cols = canvas.cols_per_row(bounds);
+        let start = self.scroll_y.min(self.editor.len_lines());
+        let end = (start + vis_rows + 1).min(self.editor.len_lines());
+        let vis_max = (start..end)
             .map(|i| {
                 let s = self.editor.line_display(i).unwrap_or_default();
                 let chars: Vec<char> = s.chars().collect();
                 char_col_to_visual_col(&chars, chars.len())
             })
             .max()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        vis_max.max(self.scroll_x + vis_cols)
     }
 
     fn save_to_current_path(&mut self) -> bool {
@@ -1220,12 +1227,17 @@ impl GuiApp {
         if self.find_open {
             let match_count = if self.find_query.is_empty() {
                 String::new()
+            } else if self.editor.len_chars() > 1_000_000 {
+                "Enter to find".to_owned()
             } else {
-                let n = self
-                    .editor
-                    .find_all(&self.find_query, self.case_sensitive)
-                    .len();
-                format!("{n} match(es)")
+                let (n, truncated) =
+                    self.editor
+                        .count_matches_capped(&self.find_query, self.case_sensitive, 10_000);
+                if truncated {
+                    format!("{n}+ matches")
+                } else {
+                    format!("{n} match(es)")
+                }
             };
 
             let find_row = row![
@@ -1675,15 +1687,29 @@ impl<'a> EditorCanvas<'a> {
             .max(1.0) as usize
     }
 
-    fn max_visual_cols(&self) -> usize {
-        (0..self.editor.len_lines())
+    fn total_visual_rows(&self, bounds: Rectangle) -> usize {
+        if self.word_wrap {
+            self.build_visual_rows(bounds).len()
+        } else {
+            self.editor.len_lines()
+        }
+    }
+
+    fn visible_max_visual_cols(&self, bounds: Rectangle) -> usize {
+        let vis_rows = self.visible_rows(bounds);
+        let vis_cols = self.cols_per_row(bounds);
+        let total = self.editor.len_lines();
+        let start = self.scroll_y.min(total.saturating_sub(vis_rows));
+        let end = (start + vis_rows + 1).min(total);
+        let vis_max = (start..end)
             .map(|i| {
                 let s = self.editor.line_display(i).unwrap_or_default();
                 let chars: Vec<char> = s.chars().collect();
                 char_col_to_visual_col(&chars, chars.len())
             })
             .max()
-            .unwrap_or(0)
+            .unwrap_or(0);
+        vis_max.max(self.scroll_x + vis_cols)
     }
 
     fn build_visual_rows(&self, bounds: Rectangle) -> Vec<VisualRow> {
@@ -1730,22 +1756,33 @@ impl<'a> EditorCanvas<'a> {
     }
 
     fn pos_to_line_col(&self, pos: Point, bounds: Rectangle) -> Option<(usize, usize)> {
-        let rows = self.build_visual_rows(bounds);
         let vis_rows = self.visible_rows(bounds);
+        let rel_row = ((pos.y - TEXT_PADDING_TOP).max(0.0) / self.line_height) as usize;
+        let text_x = (pos.x - self.gutter_width() - 8.0).max(0.0);
+        let col_in_view = (text_x / self.char_width).round() as usize;
+
+        if !self.word_wrap {
+            let total = self.editor.len_lines();
+            if total == 0 {
+                return None;
+            }
+            let max_scroll = total.saturating_sub(vis_rows);
+            let eff_scroll_y = self.scroll_y.min(max_scroll);
+            let line_idx = (eff_scroll_y + rel_row).min(total - 1);
+            let target_vcol = self.scroll_x + col_in_view;
+            let content = self.editor.line_display(line_idx).unwrap_or_default();
+            let raw_chars: Vec<char> = content.chars().collect();
+            let char_col = visual_col_to_char_col(&raw_chars, target_vcol);
+            return Some((line_idx, char_col));
+        }
+
+        let rows = self.build_visual_rows(bounds);
         let max_scroll = rows.len().saturating_sub(vis_rows);
         let eff_scroll_y = self.scroll_y.min(max_scroll);
-        let rel_row = ((pos.y - TEXT_PADDING_TOP).max(0.0) / self.line_height) as usize;
         let vrow_idx = (eff_scroll_y + rel_row).min(rows.len().saturating_sub(1));
         let vrow = rows.get(vrow_idx)?;
 
-        let text_x = (pos.x - self.gutter_width() - 8.0).max(0.0);
-        let col_in_view = (text_x / self.char_width).round() as usize;
-        let target_vcol = if self.word_wrap {
-            (vrow.start_vcol + col_in_view).min(vrow.end_vcol)
-        } else {
-            self.scroll_x + col_in_view
-        };
-
+        let target_vcol = (vrow.start_vcol + col_in_view).min(vrow.end_vcol);
         let content = self.editor.line_display(vrow.line_idx).unwrap_or_default();
         let raw_chars: Vec<char> = content.chars().collect();
         let char_col = visual_col_to_char_col(&raw_chars, target_vcol);
@@ -1783,7 +1820,7 @@ impl<'a> EditorCanvas<'a> {
     }
 
     fn scroll_x_from_pointer(&self, x: f32, bounds: Rectangle) -> usize {
-        let max_cols = self.max_visual_cols();
+        let max_cols = self.visible_max_visual_cols(bounds);
         let vis = self.cols_per_row(bounds);
         let max_scroll = max_cols.saturating_sub(vis);
         if max_scroll == 0 {
@@ -1819,8 +1856,8 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
                     let vbar = self.vbar_rect(bounds);
                     if pos.x >= vbar.x && pos.y <= vbar.height {
                         state.dragging = Some(DragMode::VerticalScroll);
-                        let rows = self.build_visual_rows(bounds);
-                        let y = self.scroll_y_from_pointer(pos.y, bounds, rows.len());
+                        let total_rows = self.total_visual_rows(bounds);
+                        let y = self.scroll_y_from_pointer(pos.y, bounds, total_rows);
                         return (
                             canvas::event::Status::Captured,
                             Some(Message::SetScrollY(y)),
@@ -1892,8 +1929,8 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
                     );
                     return match mode {
                         DragMode::VerticalScroll => {
-                            let rows = self.build_visual_rows(bounds);
-                            let y = self.scroll_y_from_pointer(pos.y, bounds, rows.len());
+                            let total_rows = self.total_visual_rows(bounds);
+                            let y = self.scroll_y_from_pointer(pos.y, bounds, total_rows);
                             (
                                 canvas::event::Status::Captured,
                                 Some(Message::SetScrollY(y)),
@@ -1979,9 +2016,16 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
         frame.fill_rectangle(Point::ORIGIN, bounds.size(), BG_EDITOR);
         frame.fill_rectangle(Point::ORIGIN, Size::new(gutter_w, text_h), BG_GUTTER);
 
-        let rows = self.build_visual_rows(bounds);
         let vis_rows = self.visible_rows(bounds);
-        let max_scroll_y = rows.len().saturating_sub(vis_rows);
+        let wrapped_rows = if self.word_wrap {
+            Some(self.build_visual_rows(bounds))
+        } else {
+            None
+        };
+        let total_rows = wrapped_rows
+            .as_ref()
+            .map_or_else(|| self.editor.len_lines(), Vec::len);
+        let max_scroll_y = total_rows.saturating_sub(vis_rows);
         let eff_scroll_y = self.scroll_y.min(max_scroll_y);
 
         let sel = self.editor.selection();
@@ -1994,28 +2038,26 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
             ))
         };
 
-        let search_matches: Vec<((usize, usize), (usize, usize))> = self
-            .highlight_query
-            .map(|(q, cs)| {
-                self.editor
-                    .find_all(q, cs)
-                    .into_iter()
-                    .map(|m| {
-                        (
-                            self.editor.char_to_line_col(m.start),
-                            self.editor.char_to_line_col(m.end),
-                        )
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-
         let (cur_line, cur_col) = self.editor.cursor_line_col();
+        let mut vis_max_cols = self.scroll_x + vis_cols;
 
         for screen_row in 0..=vis_rows {
             let vrow_idx = eff_scroll_y + screen_row;
-            let Some(vrow) = rows.get(vrow_idx) else {
-                break;
+            let vrow = if let Some(ref rows) = wrapped_rows {
+                let Some(r) = rows.get(vrow_idx) else {
+                    break;
+                };
+                *r
+            } else {
+                if vrow_idx >= total_rows {
+                    break;
+                }
+                VisualRow {
+                    line_idx: vrow_idx,
+                    start_vcol: 0,
+                    end_vcol: usize::MAX,
+                    is_first_segment: true,
+                }
             };
             let y = TEXT_PADDING_TOP + screen_row as f32 * self.line_height;
             if y >= text_h {
@@ -2025,6 +2067,7 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
             let full_content = self.editor.line_display(vrow.line_idx).unwrap_or_default();
             let raw_chars: Vec<char> = full_content.chars().collect();
             let expanded = expand_tabs(&raw_chars);
+            vis_max_cols = vis_max_cols.max(expanded.len());
 
             let (seg_start, seg_end) = if self.word_wrap {
                 (
@@ -2037,18 +2080,10 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
                 (s, e)
             };
 
-            for &((ml, mc_start), (ml_end, mc_end)) in &search_matches {
-                if vrow.line_idx >= ml && vrow.line_idx <= ml_end {
-                    let m_from = if vrow.line_idx == ml {
-                        char_col_to_visual_col(&raw_chars, mc_start)
-                    } else {
-                        0
-                    };
-                    let m_to = if vrow.line_idx == ml_end {
-                        char_col_to_visual_col(&raw_chars, mc_end)
-                    } else {
-                        expanded.len()
-                    };
+            if let Some((q, cs)) = self.highlight_query {
+                for (mc_start, mc_end) in self.editor.find_in_line(vrow.line_idx, q, cs) {
+                    let m_from = char_col_to_visual_col(&raw_chars, mc_start);
+                    let m_to = char_col_to_visual_col(&raw_chars, mc_end);
                     let vis_from = m_from.max(seg_start);
                     let vis_to = m_to.min(seg_end);
                     if vis_to > vis_from {
@@ -2136,8 +2171,8 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
         // Vertical scrollbar
         let vbar = self.vbar_rect(bounds);
         frame.fill_rectangle(Point::new(vbar.x, vbar.y), vbar.size(), track_color);
-        if rows.len() > vis_rows {
-            let thumb_h = ((vis_rows as f32 / rows.len() as f32) * vbar.height)
+        if total_rows > vis_rows {
+            let thumb_h = ((vis_rows as f32 / total_rows as f32) * vbar.height)
                 .clamp(MIN_THUMB_LEN, vbar.height);
             let ratio = eff_scroll_y as f32 / max_scroll_y.max(1) as f32;
             let thumb_y = vbar.y + ratio * (vbar.height - thumb_h);
@@ -2163,7 +2198,7 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
                 track_color,
             );
 
-            let max_cols = self.max_visual_cols();
+            let max_cols = vis_max_cols;
             if max_cols > vis_cols {
                 let max_scroll_x = max_cols.saturating_sub(vis_cols);
                 let eff_scroll_x = self.scroll_x.min(max_scroll_x);

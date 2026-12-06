@@ -53,13 +53,15 @@ impl LineEnding {
         }
     }
 
-    /// Detect the dominant line ending in `text`, falling back to OS default if none found.
+    /// Detect the dominant line ending in `text`, sampling up to the first 64 KiB
+    /// (or 128 line breaks) so opening multi-hundred-megabyte files stays O(1).
     pub fn detect(text: &str) -> Self {
         let mut lf = 0usize;
         let mut crlf = 0usize;
         let bytes = text.as_bytes();
+        let limit = bytes.len().min(64 * 1024);
         let mut i = 0;
-        while i < bytes.len() {
+        while i < limit && (lf + crlf) < 128 {
             if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
                 crlf += 1;
                 i += 2;

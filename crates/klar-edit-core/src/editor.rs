@@ -1,7 +1,8 @@
+use std::io::Read;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use ropey::Rope;
+use ropey::{Rope, RopeBuilder};
 
 use crate::command::{Command, Motion};
 use crate::encoding::{Encoding, LineEnding, decode_bytes, encode_text};
@@ -202,32 +203,145 @@ impl Editor {
     }
 
     /// Open a file from disk with strict encoding validation.
+    /// Streams UTF-8 files directly into `RopeBuilder` in 64 KiB chunks to avoid
+    /// allocating full-file intermediate `Vec<u8>` and `String` buffers.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, CoreError> {
         let path = path.as_ref();
-        let bytes = match std::fs::read(path) {
-            Ok(b) => b,
+        let mut file = match std::fs::File::open(path) {
+            Ok(f) => f,
             Err(e) => {
                 crate::diag::error(&format!("open read failed '{}': {e}", path.display()));
                 return Err(e.into());
             }
         };
-        match Self::from_bytes(&bytes, Some(path.to_path_buf())) {
-            Ok(ed) => {
-                crate::diag::info(&format!(
-                    "opened '{}' ({} bytes, {}, {}, {} lines)",
-                    path.display(),
-                    bytes.len(),
-                    ed.encoding.label(),
-                    ed.line_ending.label(),
-                    ed.len_lines()
-                ));
-                Ok(ed)
+
+        // Peek first 3 bytes for BOM detection
+        let mut header = [0u8; 3];
+        let mut header_len = 0usize;
+        while header_len < header.len() {
+            let n = file.read(&mut header[header_len..])?;
+            if n == 0 {
+                break;
             }
-            Err(e) => {
-                crate::diag::error(&format!("open decode failed '{}': {e}", path.display()));
-                Err(e)
+            header_len += n;
+        }
+        let head = &header[..header_len];
+
+        // UTF-16 BOM files are uncommon; decode via existing strict path.
+        if head.starts_with(&[0xFF, 0xFE]) || head.starts_with(&[0xFE, 0xFF]) {
+            let mut bytes = head.to_vec();
+            file.read_to_end(&mut bytes)?;
+            return match Self::from_bytes(&bytes, Some(path.to_path_buf())) {
+                Ok(ed) => {
+                    crate::diag::info(&format!(
+                        "opened '{}' ({} bytes, {}, {}, {} lines)",
+                        path.display(),
+                        bytes.len(),
+                        ed.encoding.label(),
+                        ed.line_ending.label(),
+                        ed.len_lines()
+                    ));
+                    Ok(ed)
+                }
+                Err(e) => {
+                    crate::diag::error(&format!("open decode failed '{}': {e}", path.display()));
+                    Err(e)
+                }
+            };
+        }
+
+        let (encoding, initial_slice): (Encoding, &[u8]) = if head == [0xEF, 0xBB, 0xBF] {
+            (Encoding::Utf8Bom, &[])
+        } else {
+            (Encoding::Utf8, head)
+        };
+
+        let mut total_bytes = header_len;
+        let mut builder = RopeBuilder::new();
+        let mut buf = vec![0u8; 64 * 1024 + 4];
+        let mut pending = 0usize;
+        if !initial_slice.is_empty() {
+            buf[..initial_slice.len()].copy_from_slice(initial_slice);
+            pending = initial_slice.len();
+        }
+        let mut detected_le: Option<LineEnding> = None;
+
+        loop {
+            let n = file.read(&mut buf[pending..pending + 64 * 1024])?;
+            total_bytes += n;
+            let end = pending + n;
+            if end == 0 {
+                break;
+            }
+            let chunk = &buf[..end];
+            if chunk.contains(&0) {
+                crate::diag::error(&format!(
+                    "open decode failed '{}': binary file",
+                    path.display()
+                ));
+                return Err(CoreError::BinaryFile);
+            }
+
+            match std::str::from_utf8(chunk) {
+                Ok(valid) => {
+                    if detected_le.is_none() && (valid.contains('\n') || n == 0) {
+                        detected_le = Some(LineEnding::detect(valid));
+                    }
+                    builder.append(valid);
+                    pending = 0;
+                }
+                Err(e) => {
+                    let valid_up_to = e.valid_up_to();
+                    if valid_up_to > 0 {
+                        let valid = std::str::from_utf8(&chunk[..valid_up_to])
+                            .map_err(|_| CoreError::UnsupportedEncoding)?;
+                        if detected_le.is_none() && valid.contains('\n') {
+                            detected_le = Some(LineEnding::detect(valid));
+                        }
+                        builder.append(valid);
+                    }
+                    if e.error_len().is_some() || n == 0 {
+                        crate::diag::error(&format!(
+                            "open decode failed '{}': invalid UTF-8",
+                            path.display()
+                        ));
+                        return Err(CoreError::UnsupportedEncoding);
+                    }
+                    let rem = end - valid_up_to;
+                    buf.copy_within(valid_up_to..end, 0);
+                    pending = rem;
+                }
+            }
+
+            if n == 0 {
+                break;
             }
         }
+
+        let rope = builder.finish();
+        let line_ending = detected_le.unwrap_or_else(LineEnding::os_default);
+        let ed = Self {
+            rope,
+            selection: Selection::caret(0),
+            preferred_col: None,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            current_rev: 0,
+            next_rev: 1,
+            saved_rev: 0,
+            encoding,
+            line_ending,
+            path: Some(path.to_path_buf()),
+        };
+        crate::diag::info(&format!(
+            "opened '{}' ({} bytes, {}, {}, {} lines)",
+            path.display(),
+            total_bytes,
+            ed.encoding.label(),
+            ed.line_ending.label(),
+            ed.len_lines()
+        ));
+        Ok(ed)
     }
 
     /// Encode the current document using its active `Encoding`.
@@ -363,10 +477,83 @@ impl Editor {
             .unwrap_or(0)
     }
 
+    /// Find non-overlapping matches of a single-line `needle` within `line_idx`,
+    /// returning `(start_col, end_col)` character column ranges relative to that line.
+    pub fn find_in_line(
+        &self,
+        line_idx: usize,
+        needle: &str,
+        case_sensitive: bool,
+    ) -> Vec<(usize, usize)> {
+        if needle.is_empty() || needle.contains('\n') || needle.contains('\r') {
+            return Vec::new();
+        }
+        let Some(line) = self.line_display(line_idx) else {
+            return Vec::new();
+        };
+        if case_sensitive && line.is_ascii() && needle.is_ascii() {
+            let mut out = Vec::new();
+            let mut pos = 0;
+            while let Some(rel) = line[pos..].find(needle) {
+                let start = pos + rel;
+                let end = start + needle.len();
+                out.push((start, end));
+                pos = end;
+            }
+            return out;
+        }
+        let chars: Vec<char> = line.chars().collect();
+        find_all_in_chars(&chars, needle, case_sensitive)
+            .into_iter()
+            .map(|m| (m.start, m.end))
+            .collect()
+    }
+
+    /// Count non-overlapping matches of `needle` up to `cap`, returning `(count, truncated)`.
+    pub fn count_matches_capped(
+        &self,
+        needle: &str,
+        case_sensitive: bool,
+        cap: usize,
+    ) -> (usize, bool) {
+        if needle.is_empty() {
+            return (0, false);
+        }
+        if !needle.contains('\n') && !needle.contains('\r') {
+            let mut count = 0usize;
+            for line_idx in 0..self.rope.len_lines() {
+                count += self.find_in_line(line_idx, needle, case_sensitive).len();
+                if count > cap {
+                    return (cap, true);
+                }
+            }
+            return (count, false);
+        }
+        let total = self.find_all(needle, case_sensitive).len();
+        if total > cap {
+            (cap, true)
+        } else {
+            (total, false)
+        }
+    }
+
     /// Find all non-overlapping matches of `needle` as character-index ranges.
     pub fn find_all(&self, needle: &str, case_sensitive: bool) -> Vec<Match> {
         if needle.is_empty() {
             return Vec::new();
+        }
+        if !needle.contains('\n') && !needle.contains('\r') {
+            let mut out = Vec::new();
+            for line_idx in 0..self.rope.len_lines() {
+                let line_start = self.rope.line_to_char(line_idx);
+                for (sc, ec) in self.find_in_line(line_idx, needle, case_sensitive) {
+                    out.push(Match {
+                        start: line_start + sc,
+                        end: line_start + ec,
+                    });
+                }
+            }
+            return out;
         }
         let chars: Vec<char> = self.rope.chars().collect();
         find_all_in_chars(&chars, needle, case_sensitive)
@@ -374,11 +561,51 @@ impl Editor {
 
     /// Jump to and select the next match after the current selection (wrapping around).
     pub fn find_next(&mut self, needle: &str, case_sensitive: bool) -> bool {
+        if needle.is_empty() {
+            return false;
+        }
+        let after = self.selection.end();
+        if !needle.contains('\n') && !needle.contains('\r') {
+            let total_lines = self.rope.len_lines();
+            if total_lines == 0 {
+                return false;
+            }
+            let start_line = self.rope.char_to_line(after.min(self.rope.len_chars()));
+            let start_col = after.saturating_sub(self.rope.line_to_char(start_line));
+
+            let mut found: Option<Match> = None;
+            for offset in 0..=total_lines {
+                let line_idx = (start_line + offset) % total_lines;
+                let line_char = self.rope.line_to_char(line_idx);
+                for (sc, ec) in self.find_in_line(line_idx, needle, case_sensitive) {
+                    if offset == 0 && sc < start_col {
+                        continue;
+                    }
+                    found = Some(Match {
+                        start: line_char + sc,
+                        end: line_char + ec,
+                    });
+                    break;
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            if let Some(m) = found {
+                self.preferred_col = None;
+                self.selection = Selection {
+                    anchor: m.start,
+                    head: m.end,
+                };
+                return true;
+            }
+            return false;
+        }
+
         let matches = self.find_all(needle, case_sensitive);
         if matches.is_empty() {
             return false;
         }
-        let after = self.selection.end();
         let target = matches
             .iter()
             .find(|m| m.start >= after)
@@ -398,11 +625,55 @@ impl Editor {
 
     /// Jump to and select the previous match before the current selection (wrapping around).
     pub fn find_prev(&mut self, needle: &str, case_sensitive: bool) -> bool {
+        if needle.is_empty() {
+            return false;
+        }
+        let before = self.selection.start();
+        if !needle.contains('\n') && !needle.contains('\r') {
+            let total_lines = self.rope.len_lines();
+            if total_lines == 0 {
+                return false;
+            }
+            let start_line = self.rope.char_to_line(before.min(self.rope.len_chars()));
+            let start_col = before.saturating_sub(self.rope.line_to_char(start_line));
+
+            let mut found: Option<Match> = None;
+            for offset in 0..=total_lines {
+                let line_idx = (start_line + total_lines - (offset % total_lines)) % total_lines;
+                let line_char = self.rope.line_to_char(line_idx);
+                for (sc, ec) in self
+                    .find_in_line(line_idx, needle, case_sensitive)
+                    .into_iter()
+                    .rev()
+                {
+                    if offset == 0 && ec > start_col {
+                        continue;
+                    }
+                    found = Some(Match {
+                        start: line_char + sc,
+                        end: line_char + ec,
+                    });
+                    break;
+                }
+                if found.is_some() {
+                    break;
+                }
+            }
+            if let Some(m) = found {
+                self.preferred_col = None;
+                self.selection = Selection {
+                    anchor: m.start,
+                    head: m.end,
+                };
+                return true;
+            }
+            return false;
+        }
+
         let matches = self.find_all(needle, case_sensitive);
         if matches.is_empty() {
             return false;
         }
-        let before = self.selection.start();
         let target = matches
             .iter()
             .rev()
@@ -996,5 +1267,34 @@ mod tests {
         assert!(ed.save_as(&bad_path).is_err());
         assert!(ed.is_dirty());
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+    }
+
+    #[test]
+    fn streaming_open_handles_multibyte_chunk_boundary_and_fast_find() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("chunk_boundary.txt");
+
+        // Place a 4-byte emoji right across the 64 KiB read boundary
+        let mut content = "a".repeat(64 * 1024 - 2);
+        content.push('🦀');
+        content.push_str("\nsecond line with Needle\nthird line with needle\n");
+        std::fs::write(&file, &content).unwrap();
+
+        let mut ed = Editor::open(&file).unwrap();
+        assert_eq!(ed.text(), content);
+        assert_eq!(ed.len_lines(), 4);
+
+        // Line-level find and capped count
+        assert_eq!(ed.find_in_line(1, "needle", false), vec![(17, 23)]);
+        assert_eq!(ed.find_in_line(1, "needle", true), vec![]);
+        assert_eq!(ed.count_matches_capped("needle", false, 1), (1, true));
+        assert_eq!(ed.count_matches_capped("needle", false, 10), (2, false));
+
+        assert!(ed.find_next("needle", false));
+        assert_eq!(ed.selected_text().as_deref(), Some("Needle"));
+        assert!(ed.find_next("needle", false));
+        assert_eq!(ed.selected_text().as_deref(), Some("needle"));
+        assert!(ed.find_prev("needle", false));
+        assert_eq!(ed.selected_text().as_deref(), Some("Needle"));
     }
 }
