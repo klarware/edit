@@ -82,8 +82,13 @@ enum Message {
     CloseGoto,
     NewFile,
     OpenFile,
+    OpenDialogFinished(Option<PathBuf>),
     SaveFile,
     SaveFileAs,
+    SaveAsDialogFinished {
+        path: Option<PathBuf>,
+        after: Option<PendingAction>,
+    },
     ExitApp,
     Copy,
     Cut,
@@ -276,13 +281,17 @@ impl GuiApp {
                 self.context_menu = None;
             }
             Message::ConfirmSave => {
-                let Some(action) = self.pending_action.clone() else {
+                let Some(action) = self.pending_action.take() else {
                     return Task::none();
                 };
-                if self.try_save_document() {
-                    self.pending_action = None;
-                    return self.execute_pending_action(action);
+                if self.editor.path().is_some() {
+                    if self.save_to_current_path() {
+                        return self.execute_pending_action(action);
+                    }
+                    // Save failed; keep document open
+                    return Task::none();
                 }
+                return spawn_save_as_dialog(Some(action));
             }
             Message::ConfirmDiscard => {
                 if let Some(action) = self.pending_action.take() {
@@ -351,11 +360,34 @@ impl GuiApp {
                     return self.execute_pending_action(PendingAction::OpenDialog);
                 }
             }
+            Message::OpenDialogFinished(Some(path)) => {
+                self.open_path(path);
+            }
+            Message::OpenDialogFinished(None) => {}
             Message::SaveFile => {
-                let _ = self.try_save_document();
+                if self.editor.path().is_some() {
+                    let _ = self.save_to_current_path();
+                } else {
+                    return spawn_save_as_dialog(None);
+                }
             }
             Message::SaveFileAs => {
-                let _ = self.try_save_as_document();
+                return spawn_save_as_dialog(None);
+            }
+            Message::SaveAsDialogFinished { path, after } => {
+                if let Some(path) = path {
+                    match self.editor.save_as(&path) {
+                        Ok(()) => {
+                            self.status_msg = format!("Saved {}", path.display());
+                            if let Some(action) = after {
+                                return self.execute_pending_action(action);
+                            }
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("Save failed: {e}");
+                        }
+                    }
+                }
             }
             Message::ExitApp => {
                 if self.editor.is_dirty() {
@@ -546,30 +578,10 @@ impl GuiApp {
             .unwrap_or(0)
     }
 
-    fn try_save_document(&mut self) -> bool {
-        if self.editor.path().is_some() {
-            match self.editor.save() {
-                Ok(()) => {
-                    self.status_msg = "Saved".to_owned();
-                    true
-                }
-                Err(e) => {
-                    self.status_msg = format!("Save failed: {e}");
-                    false
-                }
-            }
-        } else {
-            self.try_save_as_document()
-        }
-    }
-
-    fn try_save_as_document(&mut self) -> bool {
-        let Some(path) = rfd::FileDialog::new().save_file() else {
-            return false;
-        };
-        match self.editor.save_as(&path) {
+    fn save_to_current_path(&mut self) -> bool {
+        match self.editor.save() {
             Ok(()) => {
-                self.status_msg = format!("Saved {}", path.display());
+                self.status_msg = "Saved".to_owned();
                 true
             }
             Err(e) => {
@@ -590,12 +602,15 @@ impl GuiApp {
                 self.status_msg = "New document".to_owned();
                 Task::none()
             }
-            PendingAction::OpenDialog => {
-                if let Some(path) = rfd::FileDialog::new().pick_file() {
-                    self.open_path(path);
-                }
-                Task::none()
-            }
+            PendingAction::OpenDialog => Task::perform(
+                async {
+                    rfd::AsyncFileDialog::new()
+                        .pick_file()
+                        .await
+                        .map(|h| h.path().to_path_buf())
+                },
+                Message::OpenDialogFinished,
+            ),
             PendingAction::OpenPath(path) => {
                 self.open_path(path);
                 Task::none()
@@ -1347,6 +1362,21 @@ impl GuiApp {
 
         opaque(stack![backdrop, center(opaque(dialog))])
     }
+}
+
+fn spawn_save_as_dialog(after: Option<PendingAction>) -> Task<Message> {
+    Task::perform(
+        async {
+            rfd::AsyncFileDialog::new()
+                .save_file()
+                .await
+                .map(|h| h.path().to_path_buf())
+        },
+        move |path| Message::SaveAsDialogFinished {
+            path,
+            after: after.clone(),
+        },
+    )
 }
 
 fn measure_editor_char_width(font_size: f32) -> f32 {
