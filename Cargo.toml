@@ -24,7 +24,7 @@ arbitrary = { version = "1", features = ["derive"] }
 proptest = "1"
 ratatui = "0.29"
 crossterm = "0.28"
-iced = { version = "0.13", default-features = false, features = ["tiny-skia", "canvas", "advanced"] }
+iced = { version = "0.13", default-features = false, features = ["wgpu", "canvas", "advanced"] }
 rfd = "0.15"
 arboard = "3"
 clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage"] }
