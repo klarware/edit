@@ -1,4 +1,5 @@
-use iced::keyboard::{self, Key, Modifiers, key::Named};
+use iced::event::{self, Event};
+use iced::keyboard::{self, Key, Modifiers, key::Code, key::Named, key::Physical};
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Geometry, Path, Program, Text};
 use iced::widget::{
@@ -40,7 +41,14 @@ enum MenuKind {
 
 #[derive(Debug, Clone)]
 enum Message {
-    KeyPressed(Key, Modifiers),
+    KeyEvent {
+        key: Key,
+        modified_key: Key,
+        physical_key: Physical,
+        modifiers: Modifiers,
+        text: Option<String>,
+        captured: bool,
+    },
     ToggleMenu(MenuKind),
     HoverMenu(MenuKind),
     CloseMenu,
@@ -59,7 +67,9 @@ enum Message {
     ZoomIn,
     ZoomOut,
     ZoomReset,
-    OpenFind { show_replace: bool },
+    OpenFind {
+        show_replace: bool,
+    },
     CloseFind,
     FindQueryChanged(String),
     ReplaceQueryChanged(String),
@@ -68,7 +78,10 @@ enum Message {
     FindPrev,
     ReplaceCurrent,
     ReplaceAll,
-    ClickAt { line: usize, col: usize },
+    ClickAt {
+        line: usize,
+        col: usize,
+    },
     ScrollYDelta(isize),
     ScrollXDelta(isize),
     SetScrollY(usize),
@@ -173,11 +186,20 @@ impl GuiApp {
             Message::CloseMenu => {
                 self.open_menu = None;
             }
-            Message::KeyPressed(key, modifiers) => {
-                if let Some(task) = self.handle_key(key, modifiers) {
+            Message::KeyEvent {
+                key,
+                modified_key,
+                physical_key,
+                modifiers,
+                text,
+                captured,
+            } => {
+                if let Some(task) =
+                    self.handle_key(key, modified_key, physical_key, modifiers, text, captured)
+                {
                     return task;
                 }
-                if !self.find_focused {
+                if !captured {
                     self.ensure_cursor_visible(26, 70);
                 }
             }
@@ -375,81 +397,154 @@ impl GuiApp {
         Task::none()
     }
 
-    fn handle_key(&mut self, key: Key, modifiers: Modifiers) -> Option<Task<Message>> {
+    fn handle_key(
+        &mut self,
+        key: Key,
+        modified_key: Key,
+        physical_key: Physical,
+        modifiers: Modifiers,
+        text: Option<String>,
+        captured: bool,
+    ) -> Option<Task<Message>> {
         let cmd_mod = modifiers.command();
         let shift = modifiers.shift();
         let alt = modifiers.alt();
 
-        if alt
-            && let Key::Character(ref ch) = key
-            && ch.eq_ignore_ascii_case("z")
-        {
-            return Some(self.update(Message::ToggleWordWrap));
-        }
+        // Match a shortcut character strictly by the active keyboard layout's logical key
+        // (never physical QWERTY scancodes, so Dvorak / Programmer Dvorak / Colemak work properly).
+        let logical_char = |k: &Key| -> Option<char> {
+            let Key::Character(s) = k else {
+                return None;
+            };
+            let mut chars = s.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            // Some X11/WSLg setups report Ctrl+<letter> as ASCII control codes 0x01..=0x1A
+            if ('\x01'..='\x1a').contains(&ch) {
+                Some(((ch as u8) - 1 + b'a') as char)
+            } else {
+                Some(ch.to_ascii_lowercase())
+            }
+        };
 
-        if cmd_mod && let Key::Character(ref ch) = key {
-            match ch.to_lowercase().as_str() {
-                "f" => {
-                    return Some(self.update(Message::OpenFind {
-                        show_replace: false,
-                    }));
-                }
-                "h" => return Some(self.update(Message::OpenFind { show_replace: true })),
-                "n" => return Some(self.update(Message::NewFile)),
-                "o" => return Some(self.update(Message::OpenFile)),
-                "q" => return Some(self.update(Message::ExitApp)),
-                "s" => {
-                    let msg = if shift {
-                        Message::SaveFileAs
-                    } else {
-                        Message::SaveFile
-                    };
-                    return Some(self.update(msg));
-                }
-                "+" | "=" => return Some(self.update(Message::ZoomIn)),
-                "-" => return Some(self.update(Message::ZoomOut)),
-                "0" => return Some(self.update(Message::ZoomReset)),
-                _ => {}
+        let is_char = |target: char| -> bool {
+            let t = target.to_ascii_lowercase();
+            logical_char(&key) == Some(t) || logical_char(&modified_key) == Some(t)
+        };
+
+        // Alt shortcuts (Windows menu mnemonics + Word Wrap)
+        if alt && !cmd_mod {
+            if is_char('z') {
+                return Some(self.update(Message::ToggleWordWrap));
+            }
+            if is_char('f') {
+                return Some(self.update(Message::ToggleMenu(MenuKind::File)));
+            }
+            if is_char('e') {
+                return Some(self.update(Message::ToggleMenu(MenuKind::Edit)));
+            }
+            if is_char('v') {
+                return Some(self.update(Message::ToggleMenu(MenuKind::View)));
             }
         }
 
-        if self.find_focused {
-            if let Key::Named(Named::Escape) = key {
-                return Some(self.update(Message::CloseFind));
+        // Global Ctrl/Cmd shortcuts (work even when Find/Replace text inputs are focused)
+        if cmd_mod && !alt {
+            if is_char('f') {
+                return Some(self.update(Message::OpenFind {
+                    show_replace: false,
+                }));
             }
-            if let Key::Named(Named::F3) = key {
+            if is_char('h') {
+                return Some(self.update(Message::OpenFind { show_replace: true }));
+            }
+            if is_char('n') {
+                return Some(self.update(Message::NewFile));
+            }
+            if is_char('o') {
+                return Some(self.update(Message::OpenFile));
+            }
+            if is_char('q') {
+                return Some(self.update(Message::ExitApp));
+            }
+            if is_char('s') {
                 let msg = if shift {
-                    Message::FindPrev
+                    Message::SaveFileAs
                 } else {
-                    Message::FindNext
+                    Message::SaveFile
                 };
                 return Some(self.update(msg));
             }
+            if is_char('+')
+                || is_char('=')
+                || matches!(physical_key, Physical::Code(Code::NumpadAdd))
+            {
+                return Some(self.update(Message::ZoomIn));
+            }
+            if is_char('-') || matches!(physical_key, Physical::Code(Code::NumpadSubtract)) {
+                return Some(self.update(Message::ZoomOut));
+            }
+            if is_char('0') || matches!(physical_key, Physical::Code(Code::Numpad0)) {
+                return Some(self.update(Message::ZoomReset));
+            }
+        }
+
+        // Global Escape & F3 (even when Find/Replace inputs are focused)
+        if let Key::Named(Named::Escape) = key {
+            if self.open_menu.is_some() {
+                self.open_menu = None;
+                return None;
+            }
+            if self.find_open {
+                return Some(self.update(Message::CloseFind));
+            }
+            if !captured {
+                self.editor.apply(Command::ClearSelection);
+            }
+            return None;
+        }
+        if let Key::Named(Named::F3) = key {
+            let msg = if shift {
+                Message::FindPrev
+            } else {
+                Message::FindNext
+            };
+            return Some(self.update(msg));
+        }
+
+        // If a widget (e.g. Find/Replace text_input) captured this key, don't edit the document
+        if captured || self.find_focused {
             return None;
         }
 
-        if cmd_mod && let Key::Character(ref ch) = key {
-            match ch.to_lowercase().as_str() {
-                "a" => {
-                    self.editor.apply(Command::SelectAll);
-                    return None;
-                }
-                "c" => return Some(self.update(Message::Copy)),
-                "x" => return Some(self.update(Message::Cut)),
-                "v" => return Some(self.update(Message::Paste)),
-                "z" => {
-                    if shift {
-                        self.editor.apply(Command::Redo);
-                    } else {
-                        self.editor.apply(Command::Undo);
-                    }
-                    return None;
-                }
-                "y" => {
+        // Document-level Ctrl/Cmd shortcuts
+        if cmd_mod && !alt {
+            if is_char('a') {
+                self.editor.apply(Command::SelectAll);
+                return None;
+            }
+            if is_char('c') {
+                return Some(self.update(Message::Copy));
+            }
+            if is_char('x') {
+                return Some(self.update(Message::Cut));
+            }
+            if is_char('v') {
+                return Some(self.update(Message::Paste));
+            }
+            if is_char('z') {
+                if shift {
                     self.editor.apply(Command::Redo);
-                    return None;
+                } else {
+                    self.editor.apply(Command::Undo);
                 }
-                _ => {}
+                return None;
+            }
+            if is_char('y') {
+                self.editor.apply(Command::Redo);
+                return None;
             }
         }
 
@@ -460,24 +555,6 @@ impl GuiApp {
                 Named::Delete => self.editor.apply(Command::DeleteForward),
                 Named::Tab => self.editor.apply(Command::InsertChar('\t')),
                 Named::Space => self.editor.apply(Command::InsertChar(' ')),
-                Named::Escape => {
-                    if self.open_menu.is_some() {
-                        self.open_menu = None;
-                        return None;
-                    }
-                    if self.find_open {
-                        return Some(self.update(Message::CloseFind));
-                    }
-                    self.editor.apply(Command::ClearSelection);
-                }
-                Named::F3 => {
-                    let msg = if shift {
-                        Message::FindPrev
-                    } else {
-                        Message::FindNext
-                    };
-                    return Some(self.update(msg));
-                }
                 Named::ArrowLeft => self.editor.apply(Command::Move {
                     motion: if cmd_mod {
                         Motion::WordLeft
@@ -528,11 +605,17 @@ impl GuiApp {
                 }),
                 _ => {}
             },
-            Key::Character(s) => {
+            Key::Character(_) => {
                 if !cmd_mod && !alt {
-                    let s_str = s.as_str();
-                    if !s_str.is_empty() && !s_str.chars().all(|c| c.is_control()) {
-                        self.editor.apply(Command::InsertText(s_str.to_owned()));
+                    let insert = text.or_else(|| match modified_key {
+                        Key::Character(s) => Some(s.to_string()),
+                        _ => None,
+                    });
+                    if let Some(s) = insert
+                        && !s.is_empty()
+                        && !s.chars().all(|c| c.is_control())
+                    {
+                        self.editor.apply(Command::InsertText(s));
                     }
                 }
             }
@@ -542,7 +625,24 @@ impl GuiApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        keyboard::on_key_press(|key, modifiers| Some(Message::KeyPressed(key, modifiers)))
+        event::listen_with(|evt, status, _id| match evt {
+            Event::Keyboard(keyboard::Event::KeyPressed {
+                key,
+                modified_key,
+                physical_key,
+                modifiers,
+                text,
+                ..
+            }) => Some(Message::KeyEvent {
+                key,
+                modified_key,
+                physical_key,
+                modifiers,
+                text: text.map(|s| s.to_string()),
+                captured: status == event::Status::Captured,
+            }),
+            _ => None,
+        })
     }
 
     fn menu_bar_button(&self, label: &'static str, kind: MenuKind) -> Element<'_, Message> {
