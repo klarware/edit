@@ -1,20 +1,33 @@
 use std::fs;
-use std::io::Write;
+use std::io::{BufWriter, Write};
 use std::path::Path;
 use tempfile::NamedTempFile;
 
 use crate::error::CoreError;
 
-/// Atomically write `bytes` to `path` by writing to a temporary file in the
-/// same directory, preserving existing permissions and symlink targets,
-/// flushing/fsyncing it, and atomically replacing the target.
-pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
-    // If `path` is a symlink to an existing file, write through to its resolved target
+/// Atomically write to `path` via a streaming `BufWriter` over a temporary file
+/// in the same directory, preserving existing permissions and symlink targets
+/// (including dangling symlinks), flushing/fsyncing, and atomically replacing the target.
+pub fn atomic_write_with<F>(path: &Path, write_fn: F) -> Result<usize, CoreError>
+where
+    F: FnOnce(&mut BufWriter<&mut fs::File>) -> std::io::Result<usize>,
+{
+    // If `path` is a symlink, write through to its resolved target (even if dangling)
     // so we don't replace the symlink itself with a regular file.
     let target = match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => {
-            fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
-        }
+        Ok(meta) if meta.file_type().is_symlink() => fs::canonicalize(path).unwrap_or_else(|_| {
+            fs::read_link(path)
+                .map(|link_target| {
+                    if link_target.is_absolute() {
+                        link_target
+                    } else {
+                        path.parent()
+                            .unwrap_or_else(|| Path::new("."))
+                            .join(link_target)
+                    }
+                })
+                .unwrap_or_else(|_| path.to_path_buf())
+        }),
         _ => path.to_path_buf(),
     };
 
@@ -26,8 +39,12 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
         .unwrap_or_else(|| Path::new("."));
 
     let mut tmp = NamedTempFile::new_in(parent)?;
-    tmp.write_all(bytes)?;
-    tmp.flush()?;
+    let written = {
+        let mut writer = BufWriter::with_capacity(64 * 1024, tmp.as_file_mut());
+        let n = write_fn(&mut writer)?;
+        writer.flush()?;
+        n
+    };
     tmp.as_file().sync_all()?;
 
     if let Some(perms) = existing_perms {
@@ -39,6 +56,17 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
         source: e.error,
     })?;
 
+    Ok(written)
+}
+
+/// Atomically write `bytes` to `path` by writing to a temporary file in the
+/// same directory, preserving existing permissions and symlink targets,
+/// flushing/fsyncing it, and atomically replacing the target.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), CoreError> {
+    atomic_write_with(path, |w| {
+        w.write_all(bytes)?;
+        Ok(bytes.len())
+    })?;
     Ok(())
 }
 

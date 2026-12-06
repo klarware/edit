@@ -1,4 +1,4 @@
-use std::io::Read;
+use std::io::{Read, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -7,7 +7,7 @@ use ropey::{Rope, RopeBuilder};
 use crate::command::{Command, Motion};
 use crate::encoding::{Encoding, LineEnding, decode_bytes, encode_text};
 use crate::error::CoreError;
-use crate::io::atomic_write;
+use crate::io::atomic_write_with;
 
 /// A cursor/selection represented by character indices into the document.
 /// When `anchor == head`, there is no active selection (just a caret at `head`).
@@ -265,6 +265,7 @@ impl Editor {
             pending = initial_slice.len();
         }
         let mut detected_le: Option<LineEnding> = None;
+        let mut prev_ended_with_cr = false;
 
         loop {
             let n = file.read(&mut buf[pending..pending + 64 * 1024])?;
@@ -282,11 +283,20 @@ impl Editor {
                 return Err(CoreError::BinaryFile);
             }
 
-            match std::str::from_utf8(chunk) {
-                Ok(valid) => {
-                    if detected_le.is_none() && (valid.contains('\n') || n == 0) {
+            let mut record_le = |valid: &str, is_eof: bool| {
+                if detected_le.is_none() {
+                    if prev_ended_with_cr && valid.starts_with('\n') {
+                        detected_le = Some(LineEnding::CrLf);
+                    } else if valid.contains('\n') || is_eof {
                         detected_le = Some(LineEnding::detect(valid));
                     }
+                }
+                prev_ended_with_cr = valid.ends_with('\r');
+            };
+
+            match std::str::from_utf8(chunk) {
+                Ok(valid) => {
+                    record_le(valid, n == 0);
                     builder.append(valid);
                     pending = 0;
                 }
@@ -295,9 +305,7 @@ impl Editor {
                     if valid_up_to > 0 {
                         let valid = std::str::from_utf8(&chunk[..valid_up_to])
                             .map_err(|_| CoreError::UnsupportedEncoding)?;
-                        if detected_le.is_none() && valid.contains('\n') {
-                            detected_le = Some(LineEnding::detect(valid));
-                        }
+                        record_le(valid, false);
                         builder.append(valid);
                     }
                     if e.error_len().is_some() || n == 0 {
@@ -355,24 +363,75 @@ impl Editor {
         self.save_as(path)
     }
 
-    /// Atomically save to `path` and update the document's associated path.
+    /// Atomically save to `path` by streaming rope chunks directly to disk
+    /// (avoiding full-file intermediate `String`/`Vec<u8>` allocations)
+    /// and update the document's associated path.
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<(), CoreError> {
         let path = path.as_ref();
-        let bytes = self.to_bytes();
-        if let Err(e) = atomic_write(path, &bytes) {
-            crate::diag::error(&format!("save failed '{}': {e}", path.display()));
-            return Err(e);
-        }
+        let encoding = self.encoding;
+        let written = match atomic_write_with(path, |w| {
+            let mut total = 0usize;
+            match encoding {
+                Encoding::Utf8 => {
+                    for chunk in self.rope.chunks() {
+                        w.write_all(chunk.as_bytes())?;
+                        total += chunk.len();
+                    }
+                }
+                Encoding::Utf8Bom => {
+                    const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+                    w.write_all(&BOM)?;
+                    total += BOM.len();
+                    for chunk in self.rope.chunks() {
+                        w.write_all(chunk.as_bytes())?;
+                        total += chunk.len();
+                    }
+                }
+                Encoding::Utf16LeBom => {
+                    const BOM: [u8; 2] = [0xFF, 0xFE];
+                    w.write_all(&BOM)?;
+                    total += BOM.len();
+                    for chunk in self.rope.chunks() {
+                        for unit in chunk.encode_utf16() {
+                            w.write_all(&unit.to_le_bytes())?;
+                            total += 2;
+                        }
+                    }
+                }
+                Encoding::Utf16BeBom => {
+                    const BOM: [u8; 2] = [0xFE, 0xFF];
+                    w.write_all(&BOM)?;
+                    total += BOM.len();
+                    for chunk in self.rope.chunks() {
+                        for unit in chunk.encode_utf16() {
+                            w.write_all(&unit.to_be_bytes())?;
+                            total += 2;
+                        }
+                    }
+                }
+            }
+            Ok(total)
+        }) {
+            Ok(n) => n,
+            Err(e) => {
+                crate::diag::error(&format!("save failed '{}': {e}", path.display()));
+                return Err(e);
+            }
+        };
         self.path = Some(path.to_path_buf());
         self.saved_rev = self.current_rev;
         crate::diag::info(&format!(
             "saved '{}' ({} bytes, {}, {})",
             path.display(),
-            bytes.len(),
+            written,
             self.encoding.label(),
             self.line_ending.label()
         ));
         Ok(())
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.current_rev
     }
 
     pub fn path(&self) -> Option<&Path> {
@@ -485,7 +544,7 @@ impl Editor {
         needle: &str,
         case_sensitive: bool,
     ) -> Vec<(usize, usize)> {
-        if needle.is_empty() || needle.contains('\n') || needle.contains('\r') {
+        if needle.is_empty() || needle.chars().any(is_line_break) {
             return Vec::new();
         }
         let Some(line) = self.line_display(line_idx) else {
@@ -519,7 +578,7 @@ impl Editor {
         if needle.is_empty() {
             return (0, false);
         }
-        if !needle.contains('\n') && !needle.contains('\r') {
+        if !needle.chars().any(is_line_break) {
             let mut count = 0usize;
             for line_idx in 0..self.rope.len_lines() {
                 count += self.find_in_line(line_idx, needle, case_sensitive).len();
@@ -542,7 +601,7 @@ impl Editor {
         if needle.is_empty() {
             return Vec::new();
         }
-        if !needle.contains('\n') && !needle.contains('\r') {
+        if !needle.chars().any(is_line_break) {
             let mut out = Vec::new();
             for line_idx in 0..self.rope.len_lines() {
                 let line_start = self.rope.line_to_char(line_idx);
@@ -559,18 +618,18 @@ impl Editor {
         find_all_in_chars(&chars, needle, case_sensitive)
     }
 
-    /// Jump to and select the next match after the current selection (wrapping around).
-    pub fn find_next(&mut self, needle: &str, case_sensitive: bool) -> bool {
+    /// Jump to and select the next match at or after `from_char` (wrapping around).
+    pub fn find_next_from(&mut self, from_char: usize, needle: &str, case_sensitive: bool) -> bool {
         if needle.is_empty() {
             return false;
         }
-        let after = self.selection.end();
-        if !needle.contains('\n') && !needle.contains('\r') {
+        let after = from_char.min(self.rope.len_chars());
+        if !needle.chars().any(is_line_break) {
             let total_lines = self.rope.len_lines();
             if total_lines == 0 {
                 return false;
             }
-            let start_line = self.rope.char_to_line(after.min(self.rope.len_chars()));
+            let start_line = self.rope.char_to_line(after);
             let start_col = after.saturating_sub(self.rope.line_to_char(start_line));
 
             let mut found: Option<Match> = None;
@@ -623,13 +682,18 @@ impl Editor {
         }
     }
 
+    /// Jump to and select the next match after the current selection (wrapping around).
+    pub fn find_next(&mut self, needle: &str, case_sensitive: bool) -> bool {
+        self.find_next_from(self.selection.end(), needle, case_sensitive)
+    }
+
     /// Jump to and select the previous match before the current selection (wrapping around).
     pub fn find_prev(&mut self, needle: &str, case_sensitive: bool) -> bool {
         if needle.is_empty() {
             return false;
         }
         let before = self.selection.start();
-        if !needle.contains('\n') && !needle.contains('\r') {
+        if !needle.chars().any(is_line_break) {
             let total_lines = self.rope.len_lines();
             if total_lines == 0 {
                 return false;
@@ -895,10 +959,13 @@ impl Editor {
         self.redo_stack.clear();
     }
 
-    fn replace_all(&mut self, needle: &str, replacement: &str, case_sensitive: bool) {
+    /// Replace all non-overlapping occurrences of `needle` with `replacement` in a single
+    /// undoable step, returning the number of replacements made.
+    pub fn replace_all(&mut self, needle: &str, replacement: &str, case_sensitive: bool) -> usize {
         let matches = self.find_all(needle, case_sensitive);
-        if matches.is_empty() {
-            return;
+        let count = matches.len();
+        if count == 0 {
+            return 0;
         }
         let cleaned_rep: String = replacement.chars().filter(|&c| c != '\0').collect();
         let span_start = matches.first().unwrap().start;
@@ -939,6 +1006,7 @@ impl Editor {
             after_rev,
         });
         self.redo_stack.clear();
+        count
     }
 
     fn delete_range(&mut self, range: Range<usize>) {
@@ -1296,5 +1364,19 @@ mod tests {
         assert_eq!(ed.selected_text().as_deref(), Some("needle"));
         assert!(ed.find_prev("needle", false));
         assert_eq!(ed.selected_text().as_deref(), Some("Needle"));
+
+        // Streaming save_as round-trips cleanly
+        let out_file = dir.path().join("saved.txt");
+        ed.save_as(&out_file).unwrap();
+        assert_eq!(std::fs::read_to_string(&out_file).unwrap(), content);
+    }
+
+    #[test]
+    fn search_handles_unicode_line_break_in_needle() {
+        let mut ed = Editor::from_text("foo\u{2028}bar");
+        let matches = ed.find_all("o\u{2028}b", true);
+        assert_eq!(matches.len(), 1);
+        assert!(ed.find_next("o\u{2028}b", true));
+        assert_eq!(ed.selected_text().as_deref(), Some("o\u{2028}b"));
     }
 }

@@ -9,21 +9,13 @@ use klar_edit_core::{CoreError, Editor, diag};
 
 #[cfg(target_os = "windows")]
 fn attach_parent_console_if_needed() {
-    let needs_console = std::env::args_os().skip(1).any(|arg| {
-        matches!(
-            arg.to_str(),
-            Some("--tui" | "--help" | "-h" | "--version" | "-V")
-        )
-    });
-    if needs_console {
-        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
-        unsafe extern "system" {
-            fn AttachConsole(dw_process_id: u32) -> i32;
-        }
-        // SAFETY: Standard Win32 kernel32 call; returns 0 if no parent console exists.
-        unsafe {
-            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
-        }
+    const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+    unsafe extern "system" {
+        fn AttachConsole(dw_process_id: u32) -> i32;
+    }
+    // SAFETY: Standard Win32 kernel32 call; returns 0 (no-op) if no parent console exists.
+    unsafe {
+        let _ = AttachConsole(ATTACH_PARENT_PROCESS);
     }
 }
 

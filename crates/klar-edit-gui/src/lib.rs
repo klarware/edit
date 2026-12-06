@@ -178,6 +178,7 @@ struct GuiApp {
     replace_query: String,
     case_sensitive: bool,
     find_input_id: text_input::Id,
+    find_count_cache: Option<(String, bool, u64, usize, bool)>,
     clipboard: LazyClipboard,
 }
 
@@ -206,8 +207,34 @@ impl GuiApp {
             replace_query: String::new(),
             case_sensitive: false,
             find_input_id: text_input::Id::unique(),
+            find_count_cache: None,
             clipboard: LazyClipboard::Uninit,
         }
+    }
+
+    fn refresh_find_count_cache(&mut self) {
+        if !self.find_open || self.find_query.is_empty() || self.editor.len_chars() > 1_000_000 {
+            self.find_count_cache = None;
+            return;
+        }
+        let rev = self.editor.revision();
+        if let Some((ref q, cs, cached_rev, _, _)) = self.find_count_cache
+            && q == &self.find_query
+            && cs == self.case_sensitive
+            && cached_rev == rev
+        {
+            return;
+        }
+        let (n, truncated) =
+            self.editor
+                .count_matches_capped(&self.find_query, self.case_sensitive, 10_000);
+        self.find_count_cache = Some((
+            self.find_query.clone(),
+            self.case_sensitive,
+            rev,
+            n,
+            truncated,
+        ));
     }
 
     fn line_height(&self) -> f32 {
@@ -599,15 +626,11 @@ impl GuiApp {
             }
             Message::ReplaceAll => {
                 self.find_focused = false;
-                let count = self
-                    .editor
-                    .find_all(&self.find_query, self.case_sensitive)
-                    .len();
-                self.editor.apply(Command::ReplaceAll {
-                    needle: self.find_query.clone(),
-                    replacement: self.replace_query.clone(),
-                    case_sensitive: self.case_sensitive,
-                });
+                let count = self.editor.replace_all(
+                    &self.find_query,
+                    &self.replace_query,
+                    self.case_sensitive,
+                );
                 self.status_msg = format!("Replaced {count} occurrence(s)");
                 self.ensure_cursor_visible();
             }
@@ -650,7 +673,7 @@ impl GuiApp {
             }
             Message::ScrollXDelta(delta) => {
                 if !self.word_wrap {
-                    let max_x = self.max_visual_line_len();
+                    let max_x = self.max_scroll_x();
                     if delta < 0 {
                         self.scroll_x = self.scroll_x.saturating_sub(delta.unsigned_abs());
                     } else {
@@ -663,14 +686,15 @@ impl GuiApp {
             }
             Message::SetScrollX(x) => {
                 if !self.word_wrap {
-                    self.scroll_x = x.min(self.max_visual_line_len());
+                    self.scroll_x = x.min(self.max_scroll_x());
                 }
             }
         }
+        self.refresh_find_count_cache();
         Task::none()
     }
 
-    fn max_visual_line_len(&self) -> usize {
+    fn max_scroll_x(&self) -> usize {
         let bounds = self.canvas_bounds();
         let canvas = self.editor_canvas();
         let vis_rows = canvas.visible_rows(bounds);
@@ -685,7 +709,7 @@ impl GuiApp {
             })
             .max()
             .unwrap_or(0);
-        vis_max.max(self.scroll_x + vis_cols)
+        vis_max.saturating_sub(vis_cols)
     }
 
     fn save_to_current_path(&mut self) -> bool {
@@ -1186,12 +1210,14 @@ impl GuiApp {
         )
         .on_press(Message::CloseContextMenu);
 
+        let clamped_x = pos.x.clamp(0.0, (self.window_size.width - 190.0).max(0.0));
+        let clamped_y = pos.y.clamp(0.0, (self.window_size.height - 220.0).max(0.0));
         let positioned = container(opaque(panel))
             .padding(Padding {
-                top: pos.y.max(0.0),
+                top: clamped_y,
                 right: 0.0,
                 bottom: 0.0,
-                left: pos.x.max(0.0),
+                left: clamped_x,
             })
             .width(Length::Fill)
             .height(Length::Fill);
@@ -1229,15 +1255,14 @@ impl GuiApp {
                 String::new()
             } else if self.editor.len_chars() > 1_000_000 {
                 "Enter to find".to_owned()
-            } else {
-                let (n, truncated) =
-                    self.editor
-                        .count_matches_capped(&self.find_query, self.case_sensitive, 10_000);
+            } else if let Some((_, _, _, n, truncated)) = self.find_count_cache {
                 if truncated {
                     format!("{n}+ matches")
                 } else {
                     format!("{n} match(es)")
                 }
+            } else {
+                String::new()
             };
 
             let find_row = row![
@@ -1501,7 +1526,10 @@ fn spawn_save_as_dialog(after: Option<PendingAction>) -> Task<Message> {
 
 fn fast_exit() -> Task<Message> {
     #[cfg(not(test))]
-    std::process::exit(0);
+    {
+        klar_edit_core::diag::info("clean exit");
+        std::process::exit(0);
+    }
     #[cfg(test)]
     iced::exit()
 }
@@ -1697,19 +1725,17 @@ impl<'a> EditorCanvas<'a> {
 
     fn visible_max_visual_cols(&self, bounds: Rectangle) -> usize {
         let vis_rows = self.visible_rows(bounds);
-        let vis_cols = self.cols_per_row(bounds);
         let total = self.editor.len_lines();
         let start = self.scroll_y.min(total.saturating_sub(vis_rows));
         let end = (start + vis_rows + 1).min(total);
-        let vis_max = (start..end)
+        (start..end)
             .map(|i| {
                 let s = self.editor.line_display(i).unwrap_or_default();
                 let chars: Vec<char> = s.chars().collect();
                 char_col_to_visual_col(&chars, chars.len())
             })
             .max()
-            .unwrap_or(0);
-        vis_max.max(self.scroll_x + vis_cols)
+            .unwrap_or(0)
     }
 
     fn build_visual_rows(&self, bounds: Rectangle) -> Vec<VisualRow> {
@@ -2039,7 +2065,7 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
         };
 
         let (cur_line, cur_col) = self.editor.cursor_line_col();
-        let mut vis_max_cols = self.scroll_x + vis_cols;
+        let mut vis_max_cols = 0usize;
 
         for screen_row in 0..=vis_rows {
             let vrow_idx = eff_scroll_y + screen_row;
@@ -2069,15 +2095,12 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
             let expanded = expand_tabs(&raw_chars);
             vis_max_cols = vis_max_cols.max(expanded.len());
 
+            // Keep `seg_start` unclamped to `expanded.len()` so off-screen carets/selections
+            // on short lines do not project onto viewport column 0.
             let (seg_start, seg_end) = if self.word_wrap {
-                (
-                    vrow.start_vcol.min(expanded.len()),
-                    vrow.end_vcol.min(expanded.len()),
-                )
+                (vrow.start_vcol, vrow.end_vcol.min(expanded.len()))
             } else {
-                let s = self.scroll_x.min(expanded.len());
-                let e = (s + vis_cols + 2).min(expanded.len());
-                (s, e)
+                (self.scroll_x, self.scroll_x + vis_cols + 2)
             };
 
             if let Some((q, cs)) = self.highlight_query {
@@ -2085,7 +2108,7 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
                     let m_from = char_col_to_visual_col(&raw_chars, mc_start);
                     let m_to = char_col_to_visual_col(&raw_chars, mc_end);
                     let vis_from = m_from.max(seg_start);
-                    let vis_to = m_to.min(seg_end);
+                    let vis_to = m_to.min(seg_end.min(expanded.len()));
                     if vis_to > vis_from {
                         frame.fill_rectangle(
                             Point::new(text_x + (vis_from - seg_start) as f32 * self.char_width, y),
@@ -2138,7 +2161,9 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
                 });
             }
 
-            let visible_text: String = expanded[seg_start..seg_end].iter().collect();
+            let slice_start = seg_start.min(expanded.len());
+            let slice_end = seg_end.min(expanded.len()).max(slice_start);
+            let visible_text: String = expanded[slice_start..slice_end].iter().collect();
             frame.fill_text(Text {
                 content: visible_text,
                 position: Point::new(text_x, y + 2.0),
@@ -2456,5 +2481,9 @@ mod tests {
         // Scrolling down past EOF clamps to 0 on a 1-line document
         let _ = app.update(Message::ScrollYDelta(50));
         assert_eq!(app.scroll_y, 0);
+
+        // Scrolling right past EOL on a short document clamps to 0 (cannot scroll infinitely)
+        let _ = app.update(Message::ScrollXDelta(50));
+        assert_eq!(app.scroll_x, 0);
     }
 }

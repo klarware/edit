@@ -292,8 +292,12 @@ impl TuiApp {
                 }
                 ('z', KeyCode::Char('z')) => {
                     self.count_buf = 0;
-                    let vrows = self.build_visual_rows(text_width);
-                    let (cur_vrow, _) = self.cursor_visual_pos(&vrows);
+                    let cur_vrow = if self.word_wrap {
+                        let vrows = self.build_visual_rows(text_width);
+                        self.cursor_visual_pos(&vrows).0
+                    } else {
+                        self.editor.cursor_line_col().0
+                    };
                     self.scroll_y = cur_vrow.saturating_sub(viewport_height / 2);
                     return;
                 }
@@ -530,7 +534,8 @@ impl TuiApp {
                         let found = if self.search_backward {
                             self.editor.find_prev(&self.last_search, false)
                         } else {
-                            self.editor.find_next(&self.last_search, false)
+                            let from = self.editor.selection().end().saturating_add(1);
+                            self.editor.find_next_from(from, &self.last_search, false)
                         };
                         if found {
                             let start = self.editor.selection().start();
@@ -548,7 +553,8 @@ impl TuiApp {
                 if !self.last_search.is_empty() {
                     for _ in 0..count {
                         let found = if self.search_backward {
-                            self.editor.find_next(&self.last_search, false)
+                            let from = self.editor.selection().end().saturating_add(1);
+                            self.editor.find_next_from(from, &self.last_search, false)
                         } else {
                             self.editor.find_prev(&self.last_search, false)
                         };
@@ -927,12 +933,9 @@ impl TuiApp {
                 let replacement = parts[1].to_owned();
                 let flags = parts.get(2).copied().unwrap_or("");
                 let case_sensitive = !flags.contains('i');
-                let count = self.editor.find_all(&needle, case_sensitive).len();
-                self.editor.apply(Command::ReplaceAll {
-                    needle,
-                    replacement,
-                    case_sensitive,
-                });
+                let count = self
+                    .editor
+                    .replace_all(&needle, &replacement, case_sensitive);
                 self.status_msg = format!("Replaced {count} occurrence(s)");
                 return;
             }
@@ -1085,8 +1088,13 @@ impl TuiApp {
         (0, 0)
     }
 
-    fn update_scroll(&mut self, rows: &[VisualRow], viewport_height: usize, text_width: usize) {
-        let (cur_vrow, cur_vcol) = self.cursor_visual_pos(rows);
+    fn update_scroll(
+        &mut self,
+        cur_vrow: usize,
+        cur_vcol: usize,
+        viewport_height: usize,
+        text_width: usize,
+    ) {
         if cur_vrow < self.scroll_y {
             self.scroll_y = cur_vrow;
         } else if viewport_height > 0 && cur_vrow >= self.scroll_y + viewport_height {
@@ -1103,14 +1111,25 @@ impl TuiApp {
             }
         }
     }
+
     fn draw(&mut self, frame: &mut ratatui::Frame<'_>) {
         let area = frame.area();
-        let total_lines = self.editor.len_lines().max(1);
+        let doc_lines = self.editor.len_lines();
+        let total_lines = doc_lines.max(1);
         let gutter_width = total_lines.to_string().len().max(3);
         let viewport_height = area.height.saturating_sub(2) as usize;
         let text_width = (area.width as usize).saturating_sub(gutter_width + 1);
-        let vrows = self.build_visual_rows(text_width);
-        self.update_scroll(&vrows, viewport_height, text_width);
+        let wrapped_vrows = if self.word_wrap {
+            Some(self.build_visual_rows(text_width))
+        } else {
+            None
+        };
+        let (cur_vrow, cur_vcol) = if let Some(ref vrows) = wrapped_vrows {
+            self.cursor_visual_pos(vrows)
+        } else {
+            self.editor.cursor_line_col()
+        };
+        self.update_scroll(cur_vrow, cur_vcol, viewport_height, text_width);
 
         let chunks = Layout::default()
             .direction(Direction::Vertical)
@@ -1133,26 +1152,22 @@ impl TuiApp {
             ))
         };
 
-        let search_matches: Vec<((usize, usize), (usize, usize))> = if !self.last_search.is_empty()
-        {
-            self.editor
-                .find_all(&self.last_search, false)
-                .into_iter()
-                .map(|m| {
-                    (
-                        self.editor.char_to_line_col(m.start),
-                        self.editor.char_to_line_col(m.end),
-                    )
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
         let mut lines = Vec::with_capacity(visible_rows);
         for screen_row in 0..visible_rows {
             let vrow_idx = self.scroll_y + screen_row;
-            if let Some(vrow) = vrows.get(vrow_idx) {
+            let vrow = if let Some(ref vrows) = wrapped_vrows {
+                vrows.get(vrow_idx).copied()
+            } else if vrow_idx < doc_lines {
+                Some(VisualRow {
+                    line_idx: vrow_idx,
+                    start_col: 0,
+                    end_col: usize::MAX,
+                    is_first_segment: true,
+                })
+            } else {
+                None
+            };
+            if let Some(vrow) = vrow {
                 let gutter = if vrow.is_first_segment {
                     format!("{:>width$} ", vrow.line_idx + 1, width = gutter_width)
                 } else {
@@ -1177,16 +1192,13 @@ impl TuiApp {
                 let seg_len = seg_end.saturating_sub(seg_start);
                 let mut styles = vec![Style::default(); seg_len];
 
-                for &((ml, mc_start), (ml_end, mc_end)) in &search_matches {
-                    if vrow.line_idx >= ml && vrow.line_idx <= ml_end {
-                        let m_from = if vrow.line_idx == ml { mc_start } else { 0 };
-                        let m_to = if vrow.line_idx == ml_end {
-                            mc_end
-                        } else {
-                            chars.len()
-                        };
-                        let vis_from = m_from.max(seg_start).min(seg_end);
-                        let vis_to = m_to.max(vis_from).min(seg_end);
+                if !self.last_search.is_empty() {
+                    for (mc_start, mc_end) in
+                        self.editor
+                            .find_in_line(vrow.line_idx, &self.last_search, false)
+                    {
+                        let vis_from = mc_start.max(seg_start).min(seg_end);
+                        let vis_to = mc_end.max(vis_from).min(seg_end);
                         for slot in &mut styles[(vis_from - seg_start)..(vis_to - seg_start)] {
                             *slot = Style::default().bg(Color::Yellow).fg(Color::Black);
                         }
@@ -1290,7 +1302,6 @@ impl TuiApp {
                 ));
             }
             _ => {
-                let (cur_vrow, cur_vcol) = self.cursor_visual_pos(&vrows);
                 let screen_y = cur_vrow.saturating_sub(self.scroll_y) as u16;
                 let col_offset = if self.word_wrap {
                     cur_vcol
@@ -1326,6 +1337,14 @@ fn strip_one_trailing_newline(s: &str) -> &str {
 
 /// Launch the Vim-style TUI frontend.
 pub fn run(editor: Editor) -> io::Result<()> {
+    // Ensure terminal raw mode / alternate screen are restored even with `panic = "abort"`.
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+        prev_hook(info);
+    }));
+
     enable_raw_mode()?;
     let _guard = TerminalGuard;
     let mut stdout = io::stdout();
@@ -1588,5 +1607,25 @@ mod tests {
         assert!(buffer_row(&terminal, 1).starts_with("    "));
         // First char of "alpha" at x=4, y=0 has Yellow search highlight background
         assert_eq!(terminal.backend().buffer()[(4, 0)].bg, Color::Yellow);
+    }
+
+    #[test]
+    fn tui_search_n_advances_to_subsequent_matches() {
+        let mut app = test_app("foo bar foo baz foo");
+        press(&mut app, KeyCode::Char('/'));
+        type_chars(&mut app, "foo");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.editor.cursor_line_col(), (0, 0));
+
+        // Pressing `n` must advance to the second match at col 8, not stay stuck at col 0
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.editor.cursor_line_col(), (0, 8));
+
+        press(&mut app, KeyCode::Char('n'));
+        assert_eq!(app.editor.cursor_line_col(), (0, 16));
+
+        // Pressing `N` moves back to col 8
+        press(&mut app, KeyCode::Char('N'));
+        assert_eq!(app.editor.cursor_line_col(), (0, 8));
     }
 }
