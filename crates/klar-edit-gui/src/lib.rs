@@ -341,7 +341,8 @@ impl GuiApp {
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match &message {
-            Message::ToggleMenu(_)
+            Message::FontLoaded
+            | Message::ToggleMenu(_)
             | Message::HoverMenu(_)
             | Message::CloseMenu
             | Message::OpenContextMenu(_)
@@ -2245,7 +2246,14 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
 
 /// Launch the cross-platform `iced` GUI frontend.
 pub fn run(editor: Editor) -> iced::Result {
-    let initial = GuiApp::new(editor);
+    run_with_status(editor, None)
+}
+
+pub fn run_with_status(editor: Editor, initial_status: Option<String>) -> iced::Result {
+    let mut initial = GuiApp::new(editor);
+    if let Some(msg) = initial_status {
+        initial.status_msg = msg;
+    }
     let icon = window::icon::from_rgba(ICON_RGBA_64.to_vec(), 64, 64).ok();
     iced::application(GuiApp::title, GuiApp::update, GuiApp::view)
         .subscription(GuiApp::subscription)

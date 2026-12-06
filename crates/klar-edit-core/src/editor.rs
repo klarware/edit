@@ -1,11 +1,13 @@
-use std::io::{Read, Write};
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use ropey::{Rope, RopeBuilder};
 
 use crate::command::{Command, Motion};
-use crate::encoding::{Encoding, LineEnding, decode_bytes, encode_text};
+use crate::encoding::{
+    Encoding, LineEnding, decode_bytes, decode_win1252_byte, encode_text, encode_win1252_char,
+};
 use crate::error::CoreError;
 use crate::io::atomic_write_with;
 
@@ -266,6 +268,7 @@ impl Editor {
         }
         let mut detected_le: Option<LineEnding> = None;
         let mut prev_ended_with_cr = false;
+        let mut fallback_win1252 = false;
 
         loop {
             let n = file.read(&mut buf[pending..pending + 64 * 1024])?;
@@ -309,6 +312,10 @@ impl Editor {
                         builder.append(valid);
                     }
                     if e.error_len().is_some() || n == 0 {
+                        if encoding == Encoding::Utf8 {
+                            fallback_win1252 = true;
+                            break;
+                        }
                         crate::diag::error(&format!(
                             "open decode failed '{}': invalid UTF-8",
                             path.display()
@@ -324,6 +331,76 @@ impl Editor {
             if n == 0 {
                 break;
             }
+        }
+
+        if fallback_win1252 {
+            file.seek(SeekFrom::Start(0))?;
+            let mut w_builder = RopeBuilder::new();
+            let mut w_buf = vec![0u8; 64 * 1024];
+            let mut w_str = String::with_capacity(64 * 1024);
+            let mut w_le: Option<LineEnding> = None;
+            let mut w_prev_cr = false;
+            let mut w_total = 0usize;
+
+            loop {
+                let n = file.read(&mut w_buf)?;
+                if n == 0 {
+                    break;
+                }
+                w_total += n;
+                w_str.clear();
+                for &b in &w_buf[..n] {
+                    if b == 0 {
+                        crate::diag::error(&format!(
+                            "open decode failed '{}': binary file",
+                            path.display()
+                        ));
+                        return Err(CoreError::BinaryFile);
+                    }
+                    let Some(ch) = decode_win1252_byte(b) else {
+                        crate::diag::error(&format!(
+                            "open decode failed '{}': invalid UTF-8 / Windows-1252",
+                            path.display()
+                        ));
+                        return Err(CoreError::UnsupportedEncoding);
+                    };
+                    w_str.push(ch);
+                }
+                if w_le.is_none() {
+                    if w_prev_cr && w_str.starts_with('\n') {
+                        w_le = Some(LineEnding::CrLf);
+                    } else if w_str.contains('\n') {
+                        w_le = Some(LineEnding::detect(&w_str));
+                    }
+                }
+                w_prev_cr = w_str.ends_with('\r');
+                w_builder.append(&w_str);
+            }
+
+            let rope = w_builder.finish();
+            let line_ending = w_le.unwrap_or_else(LineEnding::os_default);
+            let ed = Self {
+                rope,
+                selection: Selection::caret(0),
+                preferred_col: None,
+                undo_stack: Vec::new(),
+                redo_stack: Vec::new(),
+                current_rev: 0,
+                next_rev: 1,
+                saved_rev: 0,
+                encoding: Encoding::Windows1252,
+                line_ending,
+                path: Some(path.to_path_buf()),
+            };
+            crate::diag::info(&format!(
+                "opened '{}' ({} bytes, {}, {}, {} lines)",
+                path.display(),
+                w_total,
+                ed.encoding.label(),
+                ed.line_ending.label(),
+                ed.len_lines()
+            ));
+            return Ok(ed);
         }
 
         let rope = builder.finish();
@@ -368,6 +445,16 @@ impl Editor {
     /// and update the document's associated path.
     pub fn save_as(&mut self, path: impl AsRef<Path>) -> Result<(), CoreError> {
         let path = path.as_ref();
+        // If a Windows-1252 document now contains characters outside Windows-1252,
+        // upgrade to UTF-8 so no user-typed characters are lost.
+        if self.encoding == Encoding::Windows1252
+            && !self
+                .rope
+                .chunks()
+                .all(|c| c.chars().all(|ch| encode_win1252_char(ch).is_some()))
+        {
+            self.encoding = Encoding::Utf8;
+        }
         let encoding = self.encoding;
         let written = match atomic_write_with(path, |w| {
             let mut total = 0usize;
@@ -407,6 +494,19 @@ impl Editor {
                             w.write_all(&unit.to_be_bytes())?;
                             total += 2;
                         }
+                    }
+                }
+                Encoding::Windows1252 => {
+                    let mut tmp = Vec::with_capacity(4096);
+                    for chunk in self.rope.chunks() {
+                        tmp.clear();
+                        for ch in chunk.chars() {
+                            if let Some(b) = encode_win1252_char(ch) {
+                                tmp.push(b);
+                            }
+                        }
+                        w.write_all(&tmp)?;
+                        total += tmp.len();
                     }
                 }
             }
@@ -1378,5 +1478,30 @@ mod tests {
         assert_eq!(matches.len(), 1);
         assert!(ed.find_next("o\u{2028}b", true));
         assert_eq!(ed.selected_text().as_deref(), Some("o\u{2028}b"));
+    }
+
+    #[test]
+    fn windows_1252_open_and_save_round_trips_losslessly() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("readme.txt");
+        // Includes Windows-1252 copyright (0xA9), euro (0x80), smart quotes (0x93/0x94), CRLF
+        let raw = b"Copyright \xa9 2026 \x80 \x93Klar\x94\r\nLine 2\r\n";
+        std::fs::write(&file, raw).unwrap();
+
+        let mut ed = Editor::open(&file).unwrap();
+        assert_eq!(ed.encoding(), Encoding::Windows1252);
+        assert_eq!(ed.line_ending(), LineEnding::CrLf);
+        assert_eq!(ed.text(), "Copyright © 2026 € “Klar”\r\nLine 2\r\n");
+
+        // Saving preserves Windows-1252 bytes verbatim
+        let out = dir.path().join("out.txt");
+        ed.save_as(&out).unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), raw);
+
+        // Typing a non-Windows-1252 character upgrades cleanly to UTF-8 on save
+        ed.apply(Command::InsertText("🦀".to_owned()));
+        ed.save_as(&out).unwrap();
+        assert_eq!(ed.encoding(), Encoding::Utf8);
+        assert!(std::fs::read_to_string(&out).unwrap().starts_with('🦀'));
     }
 }

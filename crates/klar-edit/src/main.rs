@@ -60,6 +60,7 @@ fn main() -> ExitCode {
         ));
     }
 
+    let mut initial_error: Option<String> = None;
     let editor = match cli.file {
         Some(path) => match Editor::open(&path) {
             Ok(ed) => ed,
@@ -69,8 +70,12 @@ fn main() -> ExitCode {
             }
             Err(e) => {
                 diag::error(&format!("startup open failed '{}': {e}", path.display()));
-                eprintln!("klar-edit: failed to open '{}': {e}", path.display());
-                return ExitCode::FAILURE;
+                if cli.tui {
+                    eprintln!("klar-edit: failed to open '{}': {e}", path.display());
+                    return ExitCode::FAILURE;
+                }
+                initial_error = Some(format!("Cannot open '{}': {e}", path.display()));
+                Editor::new()
             }
         },
         None => Editor::new(),
@@ -82,7 +87,7 @@ fn main() -> ExitCode {
             eprintln!("klar-edit (tui): {e}");
             return ExitCode::FAILURE;
         }
-    } else if let Err(e) = klar_edit_gui::run(editor) {
+    } else if let Err(e) = klar_edit_gui::run_with_status(editor, initial_error) {
         diag::error(&format!("gui exited with error: {e}"));
         eprintln!("klar-edit (gui): {e}");
         return ExitCode::FAILURE;
