@@ -850,3 +850,119 @@ pub(crate) fn strip_trailing_line_break(s: &str) -> &str {
     }
     s
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    #[test]
+    fn crlf_navigation_and_backspace_never_splits_crlf() {
+        let mut ed = Editor::from_text("ab\r\ncd");
+        // Move right: a -> b -> past \r\n -> c
+        ed.apply(Command::Move {
+            motion: Motion::Right,
+            extend_selection: false,
+        });
+        ed.apply(Command::Move {
+            motion: Motion::Right,
+            extend_selection: false,
+        });
+        assert_eq!(ed.cursor_line_col(), (0, 2));
+        ed.apply(Command::Move {
+            motion: Motion::Right,
+            extend_selection: false,
+        });
+        assert_eq!(ed.cursor_line_col(), (1, 0));
+
+        // Backspace at start of line 2 deletes the entire \r\n as one unit
+        ed.apply(Command::DeleteBackward);
+        assert_eq!(ed.text(), "abcd");
+        assert_eq!(ed.cursor_line_col(), (0, 2));
+
+        // Undo restores exact \r\n
+        ed.apply(Command::Undo);
+        assert_eq!(ed.text(), "ab\r\ncd");
+        assert_eq!(ed.cursor_line_col(), (1, 0));
+    }
+
+    #[test]
+    fn word_motion_and_word_delete_boundaries() {
+        let mut ed = Editor::from_text("foo_bar(baz)  qux");
+        ed.apply(Command::DeleteWordForward);
+        assert_eq!(ed.text(), "(baz)  qux");
+
+        ed.apply(Command::Move {
+            motion: Motion::DocEnd,
+            extend_selection: false,
+        });
+        ed.apply(Command::DeleteWordBackward);
+        assert_eq!(ed.text(), "(baz)  ");
+    }
+
+    #[test]
+    fn delete_line_first_middle_last_and_only() {
+        let mut ed = Editor::from_text("one\ntwo\nthree");
+        ed.apply(Command::Move {
+            motion: Motion::Down,
+            extend_selection: false,
+        });
+        ed.apply(Command::DeleteLine);
+        assert_eq!(ed.text(), "one\nthree");
+
+        ed.apply(Command::DeleteLine);
+        assert_eq!(ed.text(), "one\n");
+
+        ed.apply(Command::Move {
+            motion: Motion::DocStart,
+            extend_selection: false,
+        });
+        ed.apply(Command::DeleteLine);
+        assert_eq!(ed.text(), "");
+    }
+
+    #[test]
+    fn select_word_at_and_select_line_at() {
+        let mut ed = Editor::from_text("hello world_123!\nsecond line");
+        ed.apply(Command::SelectWordAt { line: 0, col: 8 });
+        assert_eq!(ed.selected_text().as_deref(), Some("world_123"));
+
+        ed.apply(Command::SelectLineAt { line: 1 });
+        assert_eq!(ed.selected_text().as_deref(), Some("second line"));
+    }
+
+    #[test]
+    fn undo_redo_branching_and_dirty_flag() {
+        let mut ed = Editor::from_text("abc");
+        assert!(!ed.is_dirty());
+
+        ed.apply(Command::InsertChar('X'));
+        assert!(ed.is_dirty());
+
+        ed.apply(Command::Undo);
+        assert!(!ed.is_dirty());
+        assert_eq!(ed.text(), "abc");
+
+        // Branching edit after undo marks dirty and clears redo
+        ed.apply(Command::InsertChar('Y'));
+        assert!(ed.is_dirty());
+        ed.apply(Command::Redo);
+        assert_eq!(ed.text(), "Yabc");
+    }
+
+    #[test]
+    fn atomic_save_failure_leaves_existing_file_untouched() {
+        let dir = TempDir::new().unwrap();
+        let file = dir.path().join("note.txt");
+        std::fs::write(&file, "original").unwrap();
+
+        let mut ed = Editor::open(&file).unwrap();
+        ed.apply(Command::InsertText("modified ".to_owned()));
+
+        // Saving to a nonexistent directory must fail cleanly
+        let bad_path = dir.path().join("no_such_dir").join("note.txt");
+        assert!(ed.save_as(&bad_path).is_err());
+        assert!(ed.is_dirty());
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+    }
+}

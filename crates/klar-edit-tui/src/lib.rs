@@ -379,14 +379,13 @@ impl TuiApp {
                 let count = self.take_count();
                 let text = self.paste_text();
                 if !text.is_empty() {
+                    let nl = self.editor.line_ending().as_str().to_owned();
                     for _ in 0..count {
                         if self.yank_linewise {
                             self.move_normal(Motion::LineEnd);
-                            self.editor.apply(Command::InsertNewline);
                             let trimmed = text.trim_end_matches(['\r', '\n']);
-                            if !trimmed.is_empty() {
-                                self.editor.apply(Command::InsertText(trimmed.to_owned()));
-                            }
+                            self.editor
+                                .apply(Command::InsertText(format!("{nl}{trimmed}")));
                             self.move_normal(Motion::LineStart);
                         } else {
                             self.move_normal(Motion::Right);
@@ -399,14 +398,13 @@ impl TuiApp {
                 let count = self.take_count();
                 let text = self.paste_text();
                 if !text.is_empty() {
+                    let nl = self.editor.line_ending().as_str().to_owned();
                     for _ in 0..count {
                         if self.yank_linewise {
                             self.move_normal(Motion::LineStart);
                             let trimmed = text.trim_end_matches(['\r', '\n']);
-                            if !trimmed.is_empty() {
-                                self.editor.apply(Command::InsertText(trimmed.to_owned()));
-                            }
-                            self.editor.apply(Command::InsertNewline);
+                            self.editor
+                                .apply(Command::InsertText(format!("{trimmed}{nl}")));
                             self.move_normal(Motion::Up);
                             self.move_normal(Motion::LineStart);
                         } else {
@@ -1284,4 +1282,160 @@ fn run_loop(
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_app(text: &str) -> TuiApp {
+        let mut app = TuiApp::new(Editor::from_text(text));
+        // Keep unit tests deterministic and independent of the OS clipboard
+        app.clipboard = None;
+        app
+    }
+
+    fn press(app: &mut TuiApp, code: KeyCode) {
+        app.handle_key(KeyEvent::new(code, KeyModifiers::NONE), 20, 80);
+    }
+
+    fn press_ctrl(app: &mut TuiApp, ch: char) {
+        app.handle_key(
+            KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL),
+            20,
+            80,
+        );
+    }
+
+    fn type_chars(app: &mut TuiApp, s: &str) {
+        for c in s.chars() {
+            press(app, KeyCode::Char(c));
+        }
+    }
+
+    #[test]
+    fn vim_insert_and_escape_to_normal() {
+        let mut app = test_app("world");
+        press(&mut app, KeyCode::Char('i'));
+        assert_eq!(app.mode, Mode::Insert);
+        type_chars(&mut app, "hello ");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.editor.text(), "hello world");
+    }
+
+    #[test]
+    fn vim_counted_dd_and_linewise_paste_p_and_upper_p() {
+        let mut app = test_app("l1\nl2\nl3\nl4");
+        type_chars(&mut app, "2dd");
+        assert_eq!(app.editor.text(), "l3\nl4");
+
+        // Linewise `p` pastes below current line
+        press(&mut app, KeyCode::Char('p'));
+        assert_eq!(app.editor.text(), "l3\nl1\nl2\nl4");
+
+        // Undo and test `P` pastes above current line
+        press(&mut app, KeyCode::Char('u'));
+        press(&mut app, KeyCode::Char('P'));
+        assert_eq!(app.editor.text(), "l1\nl2\nl3\nl4");
+    }
+
+    #[test]
+    fn vim_yy_delete_change_and_replace_char() {
+        let mut app = test_app("alpha beta gamma");
+        // `rA` replaces 'a' with 'A'
+        type_chars(&mut app, "rA");
+        assert_eq!(app.editor.text(), "Alpha beta gamma");
+
+        // `dw` deletes first word + space
+        type_chars(&mut app, "dw");
+        assert_eq!(app.editor.text(), "beta gamma");
+
+        // `D` deletes to end of line
+        press(&mut app, KeyCode::Char('w'));
+        press(&mut app, KeyCode::Char('D'));
+        assert_eq!(app.editor.text(), "beta ");
+
+        // `cc` clears line and enters Insert mode
+        type_chars(&mut app, "cc");
+        assert_eq!(app.mode, Mode::Insert);
+        type_chars(&mut app, "fresh");
+        press(&mut app, KeyCode::Esc);
+        assert_eq!(app.editor.text(), "fresh");
+
+        // `yy` + `p` duplicates line
+        type_chars(&mut app, "yyp");
+        assert_eq!(app.editor.text(), "fresh\nfresh");
+    }
+
+    #[test]
+    fn vim_visual_line_select_and_delete() {
+        let mut app = test_app("a\nb\nc\nd");
+        press(&mut app, KeyCode::Char('j')); // on "b"
+        press(&mut app, KeyCode::Char('V'));
+        assert_eq!(app.mode, Mode::VisualLine);
+        press(&mut app, KeyCode::Char('j')); // selects "b" and "c"
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(app.mode, Mode::Normal);
+        assert_eq!(app.editor.text(), "a\nd");
+    }
+
+    #[test]
+    fn vim_counted_motions_line_jump_and_caret() {
+        let mut app = test_app("line1\n  indented\nline3\nline4\nline5");
+        type_chars(&mut app, "3j");
+        assert_eq!(app.editor.cursor_line_col().0, 3);
+
+        type_chars(&mut app, "2G");
+        assert_eq!(app.editor.cursor_line_col(), (1, 0));
+
+        press(&mut app, KeyCode::Char('^'));
+        assert_eq!(app.editor.cursor_line_col(), (1, 2));
+
+        type_chars(&mut app, "gg");
+        assert_eq!(app.editor.cursor_line_col(), (0, 0));
+
+        press_ctrl(&mut app, 'f');
+        assert_eq!(app.editor.cursor_line_col().0, 4);
+    }
+
+    #[test]
+    fn vim_search_and_substitute_commands() {
+        let mut app = test_app("foo bar foo baz foo");
+        press(&mut app, KeyCode::Char('/'));
+        type_chars(&mut app, "foo");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.editor.selected_text().as_deref(), Some("foo"));
+
+        // `:%s/foo/qux/g` replaces all
+        press(&mut app, KeyCode::Char(':'));
+        type_chars(&mut app, "%s/foo/qux/g");
+        press(&mut app, KeyCode::Enter);
+        assert_eq!(app.editor.text(), "qux bar qux baz qux");
+
+        // `:noh` clears search highlight
+        press(&mut app, KeyCode::Char(':'));
+        type_chars(&mut app, "noh");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.last_search.is_empty());
+    }
+
+    #[test]
+    fn vim_quit_guard_when_dirty_and_force_quit() {
+        let mut app = test_app("hello");
+        press(&mut app, KeyCode::Char('x')); // make dirty
+        assert!(app.editor.is_dirty());
+
+        // `:q` refuses when dirty
+        press(&mut app, KeyCode::Char(':'));
+        press(&mut app, KeyCode::Char('q'));
+        press(&mut app, KeyCode::Enter);
+        assert!(!app.should_quit);
+
+        // `:q!` quits anyway
+        press(&mut app, KeyCode::Char(':'));
+        type_chars(&mut app, "q!");
+        press(&mut app, KeyCode::Enter);
+        assert!(app.should_quit);
+    }
 }

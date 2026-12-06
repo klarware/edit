@@ -2047,3 +2047,26 @@ pub fn run(editor: Editor) -> iced::Result {
             )
         })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tab_expansion_aligns_to_tab_stops() {
+        let chars: Vec<char> = "\ta\tbc\tdef\t".chars().collect();
+        let expanded: String = expand_tabs(&chars).into_iter().collect();
+        // \t -> 4, 'a' -> 5, \t -> 8, "bc" -> 10, \t -> 12, "def" -> 15, \t -> 16
+        assert_eq!(expanded, "    a   bc  def ");
+        assert_eq!(expanded.len(), 16);
+    }
+
+    #[test]
+    fn visual_and_char_col_round_trip_with_tabs_and_unicode() {
+        let chars: Vec<char> = "\tfoo\t😀bar".chars().collect();
+        for char_col in 0..=chars.len() {
+            let vcol = char_col_to_visual_col(&chars, char_col);
+            assert_eq!(visual_col_to_char_col(&chars, vcol), char_col);
+        }
+    }
+}
