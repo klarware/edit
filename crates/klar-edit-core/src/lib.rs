@@ -6,6 +6,6 @@ pub mod io;
 pub mod reference;
 
 pub use command::{Command, Motion};
-pub use editor::{Editor, Selection};
+pub use editor::{Editor, Match, Selection};
 pub use encoding::{Encoding, LineEnding, decode_bytes, encode_text};
 pub use error::CoreError;

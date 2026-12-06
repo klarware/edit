@@ -5,7 +5,7 @@
 //! that `Editor` never corrupts text, cursor/selection state, or dirty tracking.
 
 use crate::command::{Command, Motion};
-use crate::editor::{CharClass, Selection, char_class, is_line_break};
+use crate::editor::{CharClass, Selection, char_class, find_all_in_chars, is_line_break};
 use crate::encoding::LineEnding;
 
 #[derive(Debug, Clone)]
@@ -166,6 +166,36 @@ impl ReferenceEditor {
             Command::ClearSelection => {
                 self.preferred_col = None;
                 self.selection = Selection::caret(self.selection.head);
+            }
+            Command::ReplaceAll {
+                needle,
+                replacement,
+                case_sensitive,
+            } => {
+                let matches = find_all_in_chars(&self.chars, &needle, case_sensitive);
+                if matches.is_empty() {
+                    return;
+                }
+                let cleaned_rep: Vec<char> = replacement.chars().filter(|&c| c != '\0').collect();
+                let before_chars = self.chars.clone();
+                let before_sel = self.selection;
+                let span_start = matches.first().unwrap().start;
+                let span_end = matches.last().unwrap().end;
+
+                let mut inserted = Vec::new();
+                let mut prev = span_start;
+                for m in &matches {
+                    if m.start > prev {
+                        inserted.extend_from_slice(&self.chars[prev..m.start]);
+                    }
+                    inserted.extend_from_slice(&cleaned_rep);
+                    prev = m.end;
+                }
+                let new_pos = span_start + inserted.len();
+                self.preferred_col = None;
+                self.chars.splice(span_start..span_end, inserted);
+                self.selection = Selection::caret(new_pos);
+                self.record_edit(before_chars, before_sel);
             }
             Command::Undo => {
                 if let Some(entry) = self.undo_stack.pop() {

@@ -37,6 +37,18 @@ fn arb_command() -> impl Strategy<Value = Command> {
         }),
         Just(Command::SelectAll),
         Just(Command::ClearSelection),
+        (
+            "([a-zA-Z0-9 _]){0,4}",
+            "([a-zA-Z0-9 _😀]){0,4}",
+            any::<bool>(),
+        )
+            .prop_map(
+                |(needle, replacement, case_sensitive)| Command::ReplaceAll {
+                    needle,
+                    replacement,
+                    case_sensitive,
+                }
+            ),
         Just(Command::Undo),
         Just(Command::Redo),
     ]
@@ -164,4 +176,32 @@ fn open_and_save_preserves_mixed_line_endings_and_utf16_verbatim() {
     editor.save().unwrap();
     assert!(!editor.is_dirty());
     assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+}
+
+#[test]
+fn find_and_replace_flow_works_and_undoes_cleanly() {
+    let mut editor = Editor::from_text("Hello world, hello Rust, HELLO klar!");
+    assert_eq!(editor.find_all("hello", false).len(), 3);
+    assert_eq!(editor.find_all("hello", true).len(), 1);
+
+    assert!(editor.find_next("hello", false));
+    assert_eq!(editor.selected_text().as_deref(), Some("Hello"));
+
+    assert!(editor.replace_current_and_find_next("hello", "Hi", false));
+    assert_eq!(editor.text(), "Hi world, hello Rust, HELLO klar!");
+    assert_eq!(editor.selected_text().as_deref(), Some("hello"));
+
+    assert!(editor.find_prev("Hi", true));
+    assert_eq!(editor.selected_text().as_deref(), Some("Hi"));
+
+    editor.apply(Command::ReplaceAll {
+        needle: "hello".to_owned(),
+        replacement: "hey".to_owned(),
+        case_sensitive: false,
+    });
+    assert_eq!(editor.text(), "Hi world, hey Rust, hey klar!");
+
+    // Single undo reverts entire ReplaceAll
+    editor.apply(Command::Undo);
+    assert_eq!(editor.text(), "Hi world, hello Rust, HELLO klar!");
 }

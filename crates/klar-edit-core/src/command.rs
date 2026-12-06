@@ -46,6 +46,12 @@ pub enum Command {
     SelectAll,
     /// Collapse selection to the cursor head without moving.
     ClearSelection,
+    /// Replace all non-overlapping occurrences of `needle` with `replacement` as a single undoable edit.
+    ReplaceAll {
+        needle: String,
+        replacement: String,
+        case_sensitive: bool,
+    },
     /// Undo the last edit.
     Undo,
     /// Redo the last undone edit.

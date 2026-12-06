@@ -76,6 +76,47 @@ pub(crate) fn is_line_break(c: char) -> bool {
     )
 }
 
+/// A match range in character indices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Match {
+    pub start: usize,
+    pub end: usize,
+}
+
+pub(crate) fn find_all_in_chars(
+    haystack: &[char],
+    needle: &str,
+    case_sensitive: bool,
+) -> Vec<Match> {
+    let needle_chars: Vec<char> = needle.chars().collect();
+    if needle_chars.is_empty() || needle_chars.len() > haystack.len() {
+        return Vec::new();
+    }
+    let mut matches = Vec::new();
+    let nlen = needle_chars.len();
+    let mut i = 0;
+    while i + nlen <= haystack.len() {
+        let eq = if case_sensitive {
+            haystack[i..i + nlen] == needle_chars[..]
+        } else {
+            haystack[i..i + nlen]
+                .iter()
+                .zip(needle_chars.iter())
+                .all(|(a, b)| a.to_lowercase().eq(b.to_lowercase()))
+        };
+        if eq {
+            matches.push(Match {
+                start: i,
+                end: i + nlen,
+            });
+            i += nlen;
+        } else {
+            i += 1;
+        }
+    }
+    matches
+}
+
 /// Core text editor state, completely independent of any GUI or TUI framework.
 #[derive(Debug, Clone)]
 pub struct Editor {
@@ -282,6 +323,103 @@ impl Editor {
         len
     }
 
+    /// Maximum display length across all lines in the document.
+    pub fn max_line_display_len(&self) -> usize {
+        (0..self.rope.len_lines())
+            .map(|i| self.line_display_len(i))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Find all non-overlapping matches of `needle` as character-index ranges.
+    pub fn find_all(&self, needle: &str, case_sensitive: bool) -> Vec<Match> {
+        if needle.is_empty() {
+            return Vec::new();
+        }
+        let chars: Vec<char> = self.rope.chars().collect();
+        find_all_in_chars(&chars, needle, case_sensitive)
+    }
+
+    /// Jump to and select the next match after the current selection (wrapping around).
+    pub fn find_next(&mut self, needle: &str, case_sensitive: bool) -> bool {
+        let matches = self.find_all(needle, case_sensitive);
+        if matches.is_empty() {
+            return false;
+        }
+        let after = self.selection.end();
+        let target = matches
+            .iter()
+            .find(|m| m.start >= after)
+            .or_else(|| matches.first())
+            .copied();
+        if let Some(m) = target {
+            self.preferred_col = None;
+            self.selection = Selection {
+                anchor: m.start,
+                head: m.end,
+            };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Jump to and select the previous match before the current selection (wrapping around).
+    pub fn find_prev(&mut self, needle: &str, case_sensitive: bool) -> bool {
+        let matches = self.find_all(needle, case_sensitive);
+        if matches.is_empty() {
+            return false;
+        }
+        let before = self.selection.start();
+        let target = matches
+            .iter()
+            .rev()
+            .find(|m| m.end <= before)
+            .or_else(|| matches.last())
+            .copied();
+        if let Some(m) = target {
+            self.preferred_col = None;
+            self.selection = Selection {
+                anchor: m.start,
+                head: m.end,
+            };
+            true
+        } else {
+            false
+        }
+    }
+
+    /// If the current selection matches `needle`, replace it with `replacement`, then advance to the next match.
+    pub fn replace_current_and_find_next(
+        &mut self,
+        needle: &str,
+        replacement: &str,
+        case_sensitive: bool,
+    ) -> bool {
+        if needle.is_empty() {
+            return false;
+        }
+        let matches_sel = self.selected_text().is_some_and(|sel| {
+            if case_sensitive {
+                sel == needle
+            } else {
+                sel.chars()
+                    .zip(needle.chars())
+                    .all(|(a, b)| a.to_lowercase().eq(b.to_lowercase()))
+                    && sel.chars().count() == needle.chars().count()
+            }
+        });
+        if matches_sel {
+            let cleaned: String = replacement.chars().filter(|&c| c != '\0').collect();
+            if cleaned.is_empty() {
+                self.apply(Command::DeleteBackward);
+            } else {
+                self.apply(Command::InsertText(cleaned));
+            }
+        }
+        self.find_next(needle, case_sensitive)
+    }
+
     /// Apply a pure editing `Command`.
     pub fn apply(&mut self, cmd: Command) {
         match cmd {
@@ -352,6 +490,13 @@ impl Editor {
                 self.preferred_col = None;
                 self.selection = Selection::caret(self.selection.head);
             }
+            Command::ReplaceAll {
+                needle,
+                replacement,
+                case_sensitive,
+            } => {
+                self.replace_all(&needle, &replacement, case_sensitive);
+            }
             Command::Undo => {
                 self.undo();
             }
@@ -387,6 +532,52 @@ impl Editor {
             start_char: start,
             deleted,
             inserted: text.to_owned(),
+            before_sel,
+            after_sel,
+            before_rev,
+            after_rev,
+        });
+        self.redo_stack.clear();
+    }
+
+    fn replace_all(&mut self, needle: &str, replacement: &str, case_sensitive: bool) {
+        let matches = self.find_all(needle, case_sensitive);
+        if matches.is_empty() {
+            return;
+        }
+        let cleaned_rep: String = replacement.chars().filter(|&c| c != '\0').collect();
+        let span_start = matches.first().unwrap().start;
+        let span_end = matches.last().unwrap().end;
+        let before_sel = self.selection;
+        let deleted = self.rope.slice(span_start..span_end).to_string();
+
+        let mut inserted = String::new();
+        let mut prev = span_start;
+        for m in &matches {
+            if m.start > prev {
+                inserted.push_str(&self.rope.slice(prev..m.start).to_string());
+            }
+            inserted.push_str(&cleaned_rep);
+            prev = m.end;
+        }
+
+        self.preferred_col = None;
+        self.rope.remove(span_start..span_end);
+        self.rope.insert(span_start, &inserted);
+
+        let new_pos = span_start + inserted.chars().count();
+        let after_sel = Selection::caret(new_pos);
+
+        let before_rev = self.current_rev;
+        let after_rev = self.next_rev;
+        self.next_rev += 1;
+        self.current_rev = after_rev;
+        self.selection = after_sel;
+
+        self.undo_stack.push(EditEntry {
+            start_char: span_start,
+            deleted,
+            inserted,
             before_sel,
             after_sel,
             before_rev,

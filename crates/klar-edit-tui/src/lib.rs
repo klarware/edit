@@ -12,7 +12,7 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Paragraph;
+use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
@@ -20,6 +20,7 @@ enum Mode {
     Insert,
     Visual,
     Command,
+    Search,
 }
 
 impl Mode {
@@ -29,16 +30,29 @@ impl Mode {
             Mode::Insert => "INSERT",
             Mode::Visual => "VISUAL",
             Mode::Command => "COMMAND",
+            Mode::Search => "SEARCH",
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct VisualRow {
+    line_idx: usize,
+    start_col: usize,
+    end_col: usize,
+    is_first_segment: bool,
 }
 
 struct TuiApp {
     editor: Editor,
     mode: Mode,
     scroll_y: usize,
+    scroll_x: usize,
+    word_wrap: bool,
     pending_key: Option<char>,
     command_buf: String,
+    search_buf: String,
+    last_search: String,
     status_msg: String,
     yank_buf: String,
     should_quit: bool,
@@ -50,8 +64,12 @@ impl TuiApp {
             editor,
             mode: Mode::Normal,
             scroll_y: 0,
+            scroll_x: 0,
+            word_wrap: false,
             pending_key: None,
             command_buf: String::new(),
+            search_buf: String::new(),
+            last_search: String::new(),
             status_msg: String::new(),
             yank_buf: String::new(),
             should_quit: false,
@@ -86,13 +104,13 @@ impl TuiApp {
             Mode::Insert => self.handle_insert(key, viewport_height),
             Mode::Visual => self.handle_visual(key, viewport_height),
             Mode::Command => self.handle_command(key),
+            Mode::Search => self.handle_search(key),
         }
     }
 
     fn handle_normal(&mut self, key: KeyEvent, viewport_height: usize) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
-        // Handle two-key Vim sequences: gg, dd
         if let Some(pending) = self.pending_key.take() {
             match (pending, key.code) {
                 ('g', KeyCode::Char('g')) => {
@@ -184,6 +202,22 @@ impl TuiApp {
                 self.editor.apply(Command::ClearSelection);
                 self.mode = Mode::Visual;
             }
+            KeyCode::Char('/') => {
+                self.search_buf.clear();
+                self.mode = Mode::Search;
+            }
+            KeyCode::Char('n') => {
+                if !self.last_search.is_empty() && !self.editor.find_next(&self.last_search, false)
+                {
+                    self.status_msg = format!("Pattern not found: {}", self.last_search);
+                }
+            }
+            KeyCode::Char('N') => {
+                if !self.last_search.is_empty() && !self.editor.find_prev(&self.last_search, false)
+                {
+                    self.status_msg = format!("Pattern not found: {}", self.last_search);
+                }
+            }
             KeyCode::Char(':') => {
                 self.command_buf.clear();
                 self.mode = Mode::Command;
@@ -268,6 +302,32 @@ impl TuiApp {
         }
     }
 
+    fn handle_search(&mut self, key: KeyEvent) {
+        match key.code {
+            KeyCode::Esc => {
+                self.search_buf.clear();
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Backspace => {
+                if self.search_buf.pop().is_none() {
+                    self.mode = Mode::Normal;
+                }
+            }
+            KeyCode::Enter => {
+                let query = self.search_buf.clone();
+                self.mode = Mode::Normal;
+                if !query.is_empty() {
+                    self.last_search = query;
+                    if !self.editor.find_next(&self.last_search, false) {
+                        self.status_msg = format!("Pattern not found: {}", self.last_search);
+                    }
+                }
+            }
+            KeyCode::Char(c) => self.search_buf.push(c),
+            _ => {}
+        }
+    }
+
     fn handle_command(&mut self, key: KeyEvent) {
         match key.code {
             KeyCode::Esc => {
@@ -301,6 +361,44 @@ impl TuiApp {
                 col: 0,
             });
             return;
+        }
+
+        // Vim substitute: :%s/old/new/g or :%s/old/new/gi
+        if let Some(rest) = cmd.strip_prefix("%s/") {
+            let parts: Vec<&str> = rest.split('/').collect();
+            if parts.len() >= 2 {
+                let needle = parts[0].to_owned();
+                let replacement = parts[1].to_owned();
+                let flags = parts.get(2).copied().unwrap_or("");
+                let case_sensitive = !flags.contains('i');
+                let count = self.editor.find_all(&needle, case_sensitive).len();
+                self.editor.apply(Command::ReplaceAll {
+                    needle,
+                    replacement,
+                    case_sensitive,
+                });
+                self.status_msg = format!("Replaced {count} occurrence(s)");
+                return;
+            }
+        }
+
+        match cmd {
+            "set wrap" => {
+                self.word_wrap = true;
+                self.scroll_x = 0;
+                self.status_msg = "Word wrap enabled".to_owned();
+                return;
+            }
+            "set nowrap" => {
+                self.word_wrap = false;
+                self.status_msg = "Word wrap disabled".to_owned();
+                return;
+            }
+            "noh" | "nohlsearch" => {
+                self.last_search.clear();
+                return;
+            }
+            _ => {}
         }
 
         let mut parts = cmd.splitn(2, char::is_whitespace);
@@ -376,12 +474,77 @@ impl TuiApp {
         });
     }
 
-    fn update_scroll(&mut self, viewport_height: usize) {
-        let (cur_line, _) = self.editor.cursor_line_col();
-        if cur_line < self.scroll_y {
-            self.scroll_y = cur_line;
-        } else if viewport_height > 0 && cur_line >= self.scroll_y + viewport_height {
-            self.scroll_y = cur_line + 1 - viewport_height;
+    fn build_visual_rows(&self, text_width: usize) -> Vec<VisualRow> {
+        let max_cols = text_width.max(4);
+        let mut rows = Vec::with_capacity(self.editor.len_lines());
+        for line_idx in 0..self.editor.len_lines() {
+            let content = self.editor.line_display(line_idx).unwrap_or_default();
+            let chars: Vec<char> = content.chars().collect();
+            if !self.word_wrap || chars.len() <= max_cols {
+                rows.push(VisualRow {
+                    line_idx,
+                    start_col: 0,
+                    end_col: chars.len(),
+                    is_first_segment: true,
+                });
+            } else {
+                let mut start = 0;
+                let mut first = true;
+                while start < chars.len() {
+                    let limit = (start + max_cols).min(chars.len());
+                    let mut end = limit;
+                    if limit < chars.len()
+                        && let Some(rel) =
+                            chars[start..limit].iter().rposition(|c| c.is_whitespace())
+                        && rel > 0
+                    {
+                        end = start + rel + 1;
+                    }
+                    rows.push(VisualRow {
+                        line_idx,
+                        start_col: start,
+                        end_col: end,
+                        is_first_segment: first,
+                    });
+                    start = end;
+                    first = false;
+                }
+            }
+        }
+        rows
+    }
+
+    fn cursor_visual_pos(&self, rows: &[VisualRow]) -> (usize, usize) {
+        let (cur_line, cur_col) = self.editor.cursor_line_col();
+        for (idx, r) in rows.iter().enumerate() {
+            if r.line_idx == cur_line {
+                let is_last_seg = rows
+                    .get(idx + 1)
+                    .is_none_or(|next| next.line_idx != cur_line);
+                if cur_col >= r.start_col && (cur_col < r.end_col || is_last_seg) {
+                    return (idx, cur_col - r.start_col);
+                }
+            }
+        }
+        (0, 0)
+    }
+
+    fn update_scroll(&mut self, rows: &[VisualRow], viewport_height: usize, text_width: usize) {
+        let (cur_vrow, cur_vcol) = self.cursor_visual_pos(rows);
+        if cur_vrow < self.scroll_y {
+            self.scroll_y = cur_vrow;
+        } else if viewport_height > 0 && cur_vrow >= self.scroll_y + viewport_height {
+            self.scroll_y = cur_vrow + 1 - viewport_height;
+        }
+
+        if self.word_wrap {
+            self.scroll_x = 0;
+        } else if text_width > 0 {
+            if cur_vcol < self.scroll_x {
+                self.scroll_x = cur_vcol;
+            } else if cur_vcol >= self.scroll_x + text_width {
+                self.scroll_x = cur_vcol + 1 - text_width;
+            }
         }
     }
 }
@@ -410,8 +573,13 @@ fn run_loop(
 ) -> io::Result<()> {
     while !app.should_quit {
         let area = terminal.size()?;
+        let total_lines = app.editor.len_lines().max(1);
+        let gutter_width = total_lines.to_string().len().max(3);
         let viewport_height = area.height.saturating_sub(2) as usize;
-        app.update_scroll(viewport_height);
+        // Reserve 1 col for vertical scrollbar
+        let text_width = (area.width as usize).saturating_sub(gutter_width + 2);
+        let vrows = app.build_visual_rows(text_width);
+        app.update_scroll(&vrows, viewport_height, text_width);
 
         terminal.draw(|frame| {
             let chunks = Layout::default()
@@ -423,62 +591,75 @@ fn run_loop(
                 ])
                 .split(frame.area());
 
-            let total_lines = app.editor.len_lines().max(1);
-            let gutter_width = total_lines.to_string().len().max(3);
-            let visible_rows = chunks[0].height as usize;
+            let editor_chunks = Layout::default()
+                .direction(Direction::Horizontal)
+                .constraints([Constraint::Min(1), Constraint::Length(1)])
+                .split(chunks[0]);
+
+            let visible_rows = editor_chunks[0].height as usize;
 
             let sel = app.editor.selection();
-            let (sel_start_lc, sel_end_lc) = if sel.is_empty() {
-                (None, None)
+            let sel_bounds = if sel.is_empty() {
+                None
             } else {
-                (
-                    Some(app.editor.char_to_line_col(sel.start())),
-                    Some(app.editor.char_to_line_col(sel.end())),
-                )
+                Some((
+                    app.editor.char_to_line_col(sel.start()),
+                    app.editor.char_to_line_col(sel.end()),
+                ))
             };
 
             let mut lines = Vec::with_capacity(visible_rows);
-            for row in 0..visible_rows {
-                let line_idx = app.scroll_y + row;
-                if line_idx < app.editor.len_lines() {
-                    let gutter = format!("{:>width$} ", line_idx + 1, width = gutter_width);
-                    let content = app.editor.line_display(line_idx).unwrap_or_default();
+            for screen_row in 0..visible_rows {
+                let vrow_idx = app.scroll_y + screen_row;
+                if let Some(vrow) = vrows.get(vrow_idx) {
+                    let gutter = if vrow.is_first_segment {
+                        format!("{:>width$} ", vrow.line_idx + 1, width = gutter_width)
+                    } else {
+                        format!("{:>width$} ", "", width = gutter_width)
+                    };
+                    let content = app.editor.line_display(vrow.line_idx).unwrap_or_default();
+                    let chars: Vec<char> = content.chars().collect();
+
+                    let (seg_start, seg_end) = if app.word_wrap {
+                        (
+                            vrow.start_col.min(chars.len()),
+                            vrow.end_col.min(chars.len()),
+                        )
+                    } else {
+                        let s = app.scroll_x.min(chars.len());
+                        let e = (s + text_width).min(chars.len());
+                        (s, e)
+                    };
+
                     let mut spans =
                         vec![Span::styled(gutter, Style::default().fg(Color::DarkGray))];
 
-                    if let (Some((sl, sc)), Some((el, ec))) = (sel_start_lc, sel_end_lc) {
-                        if line_idx >= sl && line_idx <= el {
-                            let chars: Vec<char> = content.chars().collect();
-                            let from = if line_idx == sl {
-                                sc.min(chars.len())
-                            } else {
-                                0
-                            };
-                            let to = if line_idx == el {
-                                ec.min(chars.len())
-                            } else {
-                                chars.len()
-                            };
-                            let before: String = chars[..from].iter().collect();
-                            let mid: String = chars[from..to].iter().collect();
-                            let after: String = chars[to..].iter().collect();
-                            if !before.is_empty() {
-                                spans.push(Span::raw(before));
-                            }
-                            if !mid.is_empty() {
-                                spans.push(Span::styled(
-                                    mid,
-                                    Style::default().bg(Color::Blue).fg(Color::White),
-                                ));
-                            }
-                            if !after.is_empty() {
-                                spans.push(Span::raw(after));
-                            }
-                        } else {
-                            spans.push(Span::raw(content));
+                    if let Some(((sl, sc), (el, ec))) = sel_bounds
+                        && vrow.line_idx >= sl
+                        && vrow.line_idx <= el
+                    {
+                        let s_from = if vrow.line_idx == sl { sc } else { 0 };
+                        let s_to = if vrow.line_idx == el { ec } else { chars.len() };
+                        let vis_from = s_from.max(seg_start).min(seg_end);
+                        let vis_to = s_to.max(vis_from).min(seg_end);
+                        let before: String = chars[seg_start..vis_from].iter().collect();
+                        let mid: String = chars[vis_from..vis_to].iter().collect();
+                        let after: String = chars[vis_to..seg_end].iter().collect();
+                        if !before.is_empty() {
+                            spans.push(Span::raw(before));
+                        }
+                        if !mid.is_empty() {
+                            spans.push(Span::styled(
+                                mid,
+                                Style::default().bg(Color::Blue).fg(Color::White),
+                            ));
+                        }
+                        if !after.is_empty() {
+                            spans.push(Span::raw(after));
                         }
                     } else {
-                        spans.push(Span::raw(content));
+                        let slice: String = chars[seg_start..seg_end].iter().collect();
+                        spans.push(Span::raw(slice));
                     }
 
                     lines.push(Line::from(spans));
@@ -490,7 +671,17 @@ fn run_loop(
                 }
             }
 
-            frame.render_widget(Paragraph::new(lines), chunks[0]);
+            frame.render_widget(Paragraph::new(lines), editor_chunks[0]);
+
+            // Vertical scrollbar
+            let mut sb_state = ScrollbarState::new(vrows.len()).position(app.scroll_y);
+            frame.render_stateful_widget(
+                Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                    .begin_symbol(None)
+                    .end_symbol(None),
+                editor_chunks[1],
+                &mut sb_state,
+            );
 
             // Status bar
             let (cur_line, cur_col) = app.editor.cursor_line_col();
@@ -502,7 +693,8 @@ fn run_loop(
             let dirty = if app.editor.is_dirty() { " [+]" } else { "" };
             let status_left = format!(" {} | {file_name}{dirty}", app.mode.label());
             let status_right = format!(
-                "{} | {} | Ln {}, Col {} ",
+                "{} | {} | {} | Ln {}, Col {} ",
+                if app.word_wrap { "Wrap" } else { "NoWrap" },
                 app.editor.encoding().label(),
                 app.editor.line_ending().label(),
                 cur_line + 1,
@@ -521,28 +713,45 @@ fn run_loop(
                 chunks[1],
             );
 
-            // Command / message bar
-            let bottom_text = if app.mode == Mode::Command {
-                format!(":{}", app.command_buf)
-            } else {
-                app.status_msg.clone()
+            // Command / search / message bar
+            let bottom_text = match app.mode {
+                Mode::Command => format!(":{}", app.command_buf),
+                Mode::Search => format!("/{}", app.search_buf),
+                _ => app.status_msg.clone(),
             };
             frame.render_widget(Paragraph::new(bottom_text), chunks[2]);
 
             // Position terminal cursor
-            if app.mode == Mode::Command {
-                let cx = (1 + app.command_buf.chars().count()) as u16;
-                frame.set_cursor_position((
-                    chunks[2].x + cx.min(chunks[2].width.saturating_sub(1)),
-                    chunks[2].y,
-                ));
-            } else {
-                let screen_y = cur_line.saturating_sub(app.scroll_y) as u16;
-                let screen_x = (gutter_width + 1 + cur_col) as u16;
-                frame.set_cursor_position((
-                    chunks[0].x + screen_x.min(chunks[0].width.saturating_sub(1)),
-                    chunks[0].y + screen_y.min(chunks[0].height.saturating_sub(1)),
-                ));
+            match app.mode {
+                Mode::Command => {
+                    let cx = (1 + app.command_buf.chars().count()) as u16;
+                    frame.set_cursor_position((
+                        chunks[2].x + cx.min(chunks[2].width.saturating_sub(1)),
+                        chunks[2].y,
+                    ));
+                }
+                Mode::Search => {
+                    let cx = (1 + app.search_buf.chars().count()) as u16;
+                    frame.set_cursor_position((
+                        chunks[2].x + cx.min(chunks[2].width.saturating_sub(1)),
+                        chunks[2].y,
+                    ));
+                }
+                _ => {
+                    let (cur_vrow, cur_vcol) = app.cursor_visual_pos(&vrows);
+                    let screen_y = cur_vrow.saturating_sub(app.scroll_y) as u16;
+                    let col_offset = if app.word_wrap {
+                        cur_vcol
+                    } else {
+                        cur_vcol.saturating_sub(app.scroll_x)
+                    };
+                    let screen_x = (gutter_width + 1 + col_offset) as u16;
+                    frame.set_cursor_position((
+                        editor_chunks[0].x + screen_x.min(editor_chunks[0].width.saturating_sub(1)),
+                        editor_chunks[0].y
+                            + screen_y.min(editor_chunks[0].height.saturating_sub(1)),
+                    ));
+                }
             }
         })?;
 
