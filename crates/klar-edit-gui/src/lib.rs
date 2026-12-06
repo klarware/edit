@@ -3,12 +3,12 @@ use iced::keyboard::{self, Key, Modifiers, key::Code, key::Named, key::Physical}
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Geometry, Path, Program, Text};
 use iced::widget::{
-    button, column, container, horizontal_rule, horizontal_space, mouse_area, row, stack, text,
-    text_input,
+    button, center, column, container, horizontal_rule, horizontal_space, mouse_area, opaque, row,
+    stack, text, text_input,
 };
 use iced::{
     Background, Border, Color, Element, Font, Length, Padding, Point, Rectangle, Renderer, Size,
-    Subscription, Task, Theme,
+    Subscription, Task, Theme, window,
 };
 use klar_edit_core::{Command, Editor, Motion};
 
@@ -39,6 +39,13 @@ enum MenuKind {
     View,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PendingAction {
+    Exit,
+    NewFile,
+    OpenFile,
+}
+
 #[derive(Debug, Clone)]
 enum Message {
     KeyEvent {
@@ -52,6 +59,9 @@ enum Message {
     ToggleMenu(MenuKind),
     HoverMenu(MenuKind),
     CloseMenu,
+    ConfirmSave,
+    ConfirmDiscard,
+    ConfirmCancel,
     NewFile,
     OpenFile,
     SaveFile,
@@ -95,6 +105,7 @@ struct GuiApp {
     word_wrap: bool,
     font_size: f32,
     open_menu: Option<MenuKind>,
+    pending_action: Option<PendingAction>,
     status_msg: String,
     find_open: bool,
     replace_open: bool,
@@ -114,6 +125,7 @@ impl GuiApp {
             word_wrap: false,
             font_size: BASE_FONT_SIZE,
             open_menu: None,
+            pending_action: None,
             status_msg: String::new(),
             find_open: false,
             replace_open: false,
@@ -186,6 +198,23 @@ impl GuiApp {
             Message::CloseMenu => {
                 self.open_menu = None;
             }
+            Message::ConfirmSave => {
+                let Some(action) = self.pending_action else {
+                    return Task::none();
+                };
+                if self.try_save_document() {
+                    self.pending_action = None;
+                    return self.execute_pending_action(action);
+                }
+            }
+            Message::ConfirmDiscard => {
+                if let Some(action) = self.pending_action.take() {
+                    return self.execute_pending_action(action);
+                }
+            }
+            Message::ConfirmCancel => {
+                self.pending_action = None;
+            }
             Message::KeyEvent {
                 key,
                 modified_key,
@@ -204,48 +233,31 @@ impl GuiApp {
                 }
             }
             Message::NewFile => {
-                self.editor = Editor::new();
-                self.scroll_y = 0;
-                self.scroll_x = 0;
-                self.find_focused = false;
-                self.status_msg = "New document".to_owned();
+                if self.editor.is_dirty() {
+                    self.pending_action = Some(PendingAction::NewFile);
+                } else {
+                    return self.execute_pending_action(PendingAction::NewFile);
+                }
             }
             Message::OpenFile => {
-                if let Some(path) = rfd::FileDialog::new().pick_file() {
-                    match Editor::open(&path) {
-                        Ok(ed) => {
-                            self.editor = ed;
-                            self.scroll_y = 0;
-                            self.scroll_x = 0;
-                            self.find_focused = false;
-                            self.status_msg = format!("Opened {}", path.display());
-                        }
-                        Err(e) => {
-                            self.status_msg = format!("Cannot open file: {e}");
-                        }
-                    }
+                if self.editor.is_dirty() {
+                    self.pending_action = Some(PendingAction::OpenFile);
+                } else {
+                    return self.execute_pending_action(PendingAction::OpenFile);
                 }
             }
             Message::SaveFile => {
-                if self.editor.path().is_some() {
-                    match self.editor.save() {
-                        Ok(()) => self.status_msg = "Saved".to_owned(),
-                        Err(e) => self.status_msg = format!("Save failed: {e}"),
-                    }
-                } else {
-                    return self.update(Message::SaveFileAs);
-                }
+                let _ = self.try_save_document();
             }
             Message::SaveFileAs => {
-                if let Some(path) = rfd::FileDialog::new().save_file() {
-                    match self.editor.save_as(&path) {
-                        Ok(()) => self.status_msg = format!("Saved {}", path.display()),
-                        Err(e) => self.status_msg = format!("Save failed: {e}"),
-                    }
-                }
+                let _ = self.try_save_as_document();
             }
             Message::ExitApp => {
-                return iced::exit();
+                if self.editor.is_dirty() {
+                    self.pending_action = Some(PendingAction::Exit);
+                } else {
+                    return iced::exit();
+                }
             }
             Message::Copy => {
                 if let Some(sel) = self.editor.selected_text()
@@ -397,6 +409,70 @@ impl GuiApp {
         Task::none()
     }
 
+    fn try_save_document(&mut self) -> bool {
+        if self.editor.path().is_some() {
+            match self.editor.save() {
+                Ok(()) => {
+                    self.status_msg = "Saved".to_owned();
+                    true
+                }
+                Err(e) => {
+                    self.status_msg = format!("Save failed: {e}");
+                    false
+                }
+            }
+        } else {
+            self.try_save_as_document()
+        }
+    }
+
+    fn try_save_as_document(&mut self) -> bool {
+        let Some(path) = rfd::FileDialog::new().save_file() else {
+            return false;
+        };
+        match self.editor.save_as(&path) {
+            Ok(()) => {
+                self.status_msg = format!("Saved {}", path.display());
+                true
+            }
+            Err(e) => {
+                self.status_msg = format!("Save failed: {e}");
+                false
+            }
+        }
+    }
+
+    fn execute_pending_action(&mut self, action: PendingAction) -> Task<Message> {
+        match action {
+            PendingAction::Exit => iced::exit(),
+            PendingAction::NewFile => {
+                self.editor = Editor::new();
+                self.scroll_y = 0;
+                self.scroll_x = 0;
+                self.find_focused = false;
+                self.status_msg = "New document".to_owned();
+                Task::none()
+            }
+            PendingAction::OpenFile => {
+                if let Some(path) = rfd::FileDialog::new().pick_file() {
+                    match Editor::open(&path) {
+                        Ok(ed) => {
+                            self.editor = ed;
+                            self.scroll_y = 0;
+                            self.scroll_x = 0;
+                            self.find_focused = false;
+                            self.status_msg = format!("Opened {}", path.display());
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("Cannot open file: {e}");
+                        }
+                    }
+                }
+                Task::none()
+            }
+        }
+    }
+
     fn handle_key(
         &mut self,
         key: Key,
@@ -406,6 +482,14 @@ impl GuiApp {
         text: Option<String>,
         captured: bool,
     ) -> Option<Task<Message>> {
+        // When the Unsaved Changes dialog is open, block all document input and handle Esc/Enter
+        if self.pending_action.is_some() {
+            match key {
+                Key::Named(Named::Escape) => return Some(self.update(Message::ConfirmCancel)),
+                Key::Named(Named::Enter) => return Some(self.update(Message::ConfirmSave)),
+                _ => return None,
+            }
+        }
         let cmd_mod = modifiers.command();
         let shift = modifiers.shift();
         let alt = modifiers.alt();
@@ -625,7 +709,7 @@ impl GuiApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        event::listen_with(|evt, status, _id| match evt {
+        let keys = event::listen_with(|evt, status, _id| match evt {
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key,
                 modified_key,
@@ -642,7 +726,9 @@ impl GuiApp {
                 captured: status == event::Status::Captured,
             }),
             _ => None,
-        })
+        });
+        let close = window::close_requests().map(|_| Message::ExitApp);
+        Subscription::batch([keys, close])
     }
 
     fn menu_bar_button(&self, label: &'static str, kind: MenuKind) -> Element<'_, Message> {
@@ -914,7 +1000,7 @@ impl GuiApp {
             ..container::Style::default()
         });
 
-        column![
+        let base = column![
             menu_bar,
             horizontal_rule(1),
             editor_area,
@@ -922,8 +1008,66 @@ impl GuiApp {
             status_bar
         ]
         .width(Length::Fill)
-        .height(Length::Fill)
-        .into()
+        .height(Length::Fill);
+
+        if self.pending_action.is_some() {
+            stack![base, self.unsaved_changes_modal()].into()
+        } else {
+            base.into()
+        }
+    }
+
+    fn unsaved_changes_modal(&self) -> Element<'_, Message> {
+        let name = self
+            .editor
+            .path()
+            .and_then(|p| p.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "Untitled".to_owned());
+
+        let dialog = container(
+            column![
+                text("Unsaved Changes").size(15).color(FG_TEXT),
+                text(format!("Do you want to save changes to {name}?"))
+                    .size(13)
+                    .color(FG_MUTED),
+                row![
+                    horizontal_space(),
+                    flat_button("Save", true, Message::ConfirmSave),
+                    flat_button("Don't Save", false, Message::ConfirmDiscard),
+                    flat_button("Cancel", false, Message::ConfirmCancel),
+                ]
+                .spacing(6),
+            ]
+            .spacing(14)
+            .padding(18),
+        )
+        .width(Length::Fixed(380.0))
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(BG_MENU)),
+            border: Border {
+                color: BORDER_MENU,
+                width: 1.0,
+                radius: 4.0.into(),
+            },
+            ..container::Style::default()
+        });
+
+        let backdrop = mouse_area(
+            container(horizontal_space())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_theme| container::Style {
+                    background: Some(Background::Color(Color {
+                        a: 0.55,
+                        ..Color::BLACK
+                    })),
+                    ..container::Style::default()
+                }),
+        )
+        .on_press(Message::ConfirmCancel);
+
+        opaque(stack![backdrop, center(opaque(dialog))])
     }
 }
 
@@ -1470,5 +1614,6 @@ pub fn run(editor: Editor) -> iced::Result {
     iced::application(GuiApp::title, GuiApp::update, GuiApp::view)
         .subscription(GuiApp::subscription)
         .theme(|_| Theme::Dark)
+        .exit_on_close_request(false)
         .run_with(move || (initial, Task::none()))
 }
