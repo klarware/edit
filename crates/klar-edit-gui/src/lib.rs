@@ -18,6 +18,8 @@ use klar_edit_core::{Command, Editor, Motion};
 const BASE_FONT_SIZE: f32 = 14.0;
 const MIN_FONT_SIZE: f32 = 10.0;
 const MAX_FONT_SIZE: f32 = 32.0;
+const HACK_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/Hack-Regular.ttf");
+const EDITOR_FONT: Font = Font::with_name("Hack");
 const TAB_WIDTH: usize = 4;
 const GUTTER_PADDING: f32 = 10.0;
 const TEXT_PADDING_TOP: f32 = 6.0;
@@ -54,6 +56,7 @@ enum PendingAction {
 
 #[derive(Debug, Clone)]
 enum Message {
+    FontLoaded,
     KeyEvent {
         key: Key,
         modified_key: Key,
@@ -156,7 +159,7 @@ impl GuiApp {
             scroll_x: 0,
             word_wrap: false,
             font_size: BASE_FONT_SIZE,
-            char_width: measure_monospace_char_width(BASE_FONT_SIZE),
+            char_width: measure_editor_char_width(BASE_FONT_SIZE),
             modifiers: Modifiers::empty(),
             open_menu: None,
             context_menu: None,
@@ -232,6 +235,9 @@ impl GuiApp {
         }
 
         match message {
+            Message::FontLoaded => {
+                self.char_width = measure_editor_char_width(self.font_size);
+            }
             Message::ModifiersChanged(mods) => {
                 self.modifiers = mods;
             }
@@ -401,15 +407,15 @@ impl GuiApp {
             }
             Message::ZoomIn => {
                 self.font_size = (self.font_size + 2.0).min(MAX_FONT_SIZE);
-                self.char_width = measure_monospace_char_width(self.font_size);
+                self.char_width = measure_editor_char_width(self.font_size);
             }
             Message::ZoomOut => {
                 self.font_size = (self.font_size - 2.0).max(MIN_FONT_SIZE);
-                self.char_width = measure_monospace_char_width(self.font_size);
+                self.char_width = measure_editor_char_width(self.font_size);
             }
             Message::ZoomReset => {
                 self.font_size = BASE_FONT_SIZE;
-                self.char_width = measure_monospace_char_width(self.font_size);
+                self.char_width = measure_editor_char_width(self.font_size);
             }
             Message::OpenFind { show_replace } => {
                 self.find_open = true;
@@ -1340,7 +1346,7 @@ impl GuiApp {
     }
 }
 
-fn measure_monospace_char_width(font_size: f32) -> f32 {
+fn measure_editor_char_width(font_size: f32) -> f32 {
     use iced::advanced::text::{self, Paragraph as _};
     type P = <Renderer as iced::advanced::text::Renderer>::Paragraph;
     let sample = "MMMMMMMMMMMMMMMMMMMM";
@@ -1349,7 +1355,7 @@ fn measure_monospace_char_width(font_size: f32) -> f32 {
         bounds: Size::INFINITY,
         size: font_size.into(),
         line_height: text::LineHeight::Relative(1.2),
-        font: Font::MONOSPACE,
+        font: EDITOR_FONT,
         horizontal_alignment: iced::alignment::Horizontal::Left,
         vertical_alignment: iced::alignment::Vertical::Top,
         shaping: text::Shaping::Basic,
@@ -1940,7 +1946,7 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
                     position: Point::new(GUTTER_PADDING * 0.6, y + 2.0),
                     color: gutter_fg,
                     size: self.font_size.into(),
-                    font: Font::MONOSPACE,
+                    font: EDITOR_FONT,
                     ..Text::default()
                 });
             }
@@ -1951,7 +1957,7 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
                 position: Point::new(text_x, y + 2.0),
                 color: FG_TEXT,
                 size: self.font_size.into(),
-                font: Font::MONOSPACE,
+                font: EDITOR_FONT,
                 ..Text::default()
             });
 
@@ -2032,5 +2038,10 @@ pub fn run(editor: Editor) -> iced::Result {
         .subscription(GuiApp::subscription)
         .theme(|_| Theme::Dark)
         .exit_on_close_request(false)
-        .run_with(move || (initial, Task::none()))
+        .run_with(move || {
+            (
+                initial,
+                iced::font::load(HACK_REGULAR_BYTES).map(|_| Message::FontLoaded),
+            )
+        })
 }
