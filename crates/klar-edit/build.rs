@@ -1,6 +1,6 @@
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
@@ -20,13 +20,19 @@ fn main() {
 
     let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if target_env == "msvc" {
+        let Some(rc_exe) = find_windows_rc_exe() else {
+            println!(
+                "cargo:warning=rc.exe not found; building klar-edit.exe without embedded icon"
+            );
+            return;
+        };
         let res_path = out_dir.join("klar-edit.res");
-        let status = Command::new("rc.exe")
+        let status = Command::new(&rc_exe)
             .args(["/nologo", "/fo"])
             .arg(&res_path)
             .arg(&rc_path)
             .status()
-            .expect("failed to run rc.exe (Windows SDK Resource Compiler)");
+            .expect("failed to execute rc.exe");
         assert!(status.success(), "rc.exe failed to compile icon resource");
         println!("cargo:rustc-link-arg={}", res_path.display());
     } else {
@@ -51,9 +57,58 @@ fn main() {
                     .arg("-o")
                     .arg(&obj_path)
                     .status()
-            })
-            .expect("failed to run windres to embed Windows icon");
-        assert!(status.success(), "windres failed to compile icon resource");
-        println!("cargo:rustc-link-arg={}", obj_path.display());
+            });
+        match status {
+            Ok(s) if s.success() => println!("cargo:rustc-link-arg={}", obj_path.display()),
+            _ => println!(
+                "cargo:warning=windres failed or not found; building klar-edit.exe without embedded icon"
+            ),
+        }
     }
+}
+
+fn find_windows_rc_exe() -> Option<PathBuf> {
+    if Command::new("rc.exe").arg("/?").output().is_ok() {
+        return Some(PathBuf::from("rc.exe"));
+    }
+
+    let arch = match env::var("CARGO_CFG_TARGET_ARCH").as_deref() {
+        Ok("x86") => "x86",
+        Ok("aarch64") => "arm64",
+        _ => "x64",
+    };
+
+    let kit_roots = [
+        r"C:\Program Files (x86)\Windows Kits\10\bin",
+        r"C:\Program Files\Windows Kits\10\bin",
+    ];
+
+    for root in kit_roots {
+        let root_path = Path::new(root);
+        let Ok(entries) = fs::read_dir(root_path) else {
+            continue;
+        };
+        let mut versions: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        // Prefer newest SDK version first
+        versions.sort();
+        versions.reverse();
+
+        for ver_dir in versions {
+            let candidate = ver_dir.join(arch).join("rc.exe");
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+
+        let direct = root_path.join(arch).join("rc.exe");
+        if direct.is_file() {
+            return Some(direct);
+        }
+    }
+
+    None
 }
