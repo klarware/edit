@@ -483,7 +483,7 @@ impl GuiApp {
                 if self.editor.is_dirty() {
                     self.pending_action = Some(PendingAction::Exit);
                 } else {
-                    return iced::exit();
+                    return fast_exit();
                 }
             }
             Message::Copy => {
@@ -696,7 +696,7 @@ impl GuiApp {
 
     fn execute_pending_action(&mut self, action: PendingAction) -> Task<Message> {
         match action {
-            PendingAction::Exit => iced::exit(),
+            PendingAction::Exit => fast_exit(),
             PendingAction::NewFile => {
                 self.editor = Editor::new();
                 self.scroll_y = 0;
@@ -1485,6 +1485,13 @@ fn spawn_save_as_dialog(after: Option<PendingAction>) -> Task<Message> {
             after: after.clone(),
         },
     )
+}
+
+fn fast_exit() -> Task<Message> {
+    #[cfg(not(test))]
+    std::process::exit(0);
+    #[cfg(test)]
+    iced::exit()
 }
 
 fn measure_editor_char_width(font_size: f32) -> f32 {
