@@ -149,6 +149,7 @@ struct GuiApp {
     replace_query: String,
     case_sensitive: bool,
     find_input_id: text_input::Id,
+    clipboard: Option<arboard::Clipboard>,
 }
 
 impl GuiApp {
@@ -175,6 +176,7 @@ impl GuiApp {
             replace_query: String::new(),
             case_sensitive: false,
             find_input_id: text_input::Id::unique(),
+            clipboard: arboard::Clipboard::new().ok(),
         }
     }
 
@@ -363,21 +365,21 @@ impl GuiApp {
             }
             Message::Copy => {
                 if let Some(sel) = self.editor.selected_text()
-                    && let Ok(mut cb) = arboard::Clipboard::new()
+                    && let Some(cb) = self.clipboard.as_mut()
                 {
                     let _ = cb.set_text(sel);
                 }
             }
             Message::Cut => {
                 if let Some(sel) = self.editor.selected_text() {
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                    if let Some(cb) = self.clipboard.as_mut() {
                         let _ = cb.set_text(sel);
                     }
                     self.editor.apply(Command::DeleteBackward);
                 }
             }
             Message::Paste => {
-                if let Ok(mut cb) = arboard::Clipboard::new()
+                if let Some(cb) = self.clipboard.as_mut()
                     && let Ok(text) = cb.get_text()
                     && !text.is_empty()
                 {

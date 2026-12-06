@@ -12,13 +12,14 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::layout::{Constraint, Direction, Layout};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState};
+use ratatui::widgets::Paragraph;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     Normal,
     Insert,
     Visual,
+    VisualLine,
     Command,
     Search,
 }
@@ -29,6 +30,7 @@ impl Mode {
             Mode::Normal => "NORMAL",
             Mode::Insert => "INSERT",
             Mode::Visual => "VISUAL",
+            Mode::VisualLine => "V-LINE",
             Mode::Command => "COMMAND",
             Mode::Search => "SEARCH",
         }
@@ -50,11 +52,16 @@ struct TuiApp {
     scroll_x: usize,
     word_wrap: bool,
     pending_key: Option<char>,
+    count_buf: usize,
+    visual_line_anchor: Option<usize>,
     command_buf: String,
     search_buf: String,
     last_search: String,
+    search_backward: bool,
     status_msg: String,
     yank_buf: String,
+    yank_linewise: bool,
+    clipboard: Option<arboard::Clipboard>,
     should_quit: bool,
 }
 
@@ -67,24 +74,56 @@ impl TuiApp {
             scroll_x: 0,
             word_wrap: false,
             pending_key: None,
+            count_buf: 0,
+            visual_line_anchor: None,
             command_buf: String::new(),
             search_buf: String::new(),
             last_search: String::new(),
+            search_backward: false,
             status_msg: String::new(),
             yank_buf: String::new(),
+            yank_linewise: false,
+            clipboard: arboard::Clipboard::new().ok(),
             should_quit: false,
         }
     }
 
-    fn copy_to_clipboard(&mut self, text: String) {
+    fn take_count(&mut self) -> usize {
+        let c = self.count_buf.max(1);
+        self.count_buf = 0;
+        c
+    }
+
+    fn take_explicit_count(&mut self) -> Option<usize> {
+        if self.count_buf > 0 {
+            let c = self.count_buf;
+            self.count_buf = 0;
+            Some(c)
+        } else {
+            None
+        }
+    }
+
+    fn push_count_digit(&mut self, c: char) {
+        if let Some(d) = c.to_digit(10) {
+            self.count_buf = self
+                .count_buf
+                .saturating_mul(10)
+                .saturating_add(d as usize)
+                .min(100_000);
+        }
+    }
+
+    fn copy_to_clipboard(&mut self, text: String, linewise: bool) {
         self.yank_buf = text.clone();
-        if let Ok(mut cb) = arboard::Clipboard::new() {
+        self.yank_linewise = linewise;
+        if let Some(cb) = self.clipboard.as_mut() {
             let _ = cb.set_text(text);
         }
     }
 
-    fn paste_text(&self) -> String {
-        if let Ok(mut cb) = arboard::Clipboard::new()
+    fn paste_text(&mut self) -> String {
+        if let Some(cb) = self.clipboard.as_mut()
             && let Ok(text) = cb.get_text()
             && !text.is_empty()
         {
@@ -93,49 +132,150 @@ impl TuiApp {
         self.yank_buf.clone()
     }
 
-    fn handle_key(&mut self, key: KeyEvent, viewport_height: usize) {
+    fn handle_key(&mut self, key: KeyEvent, viewport_height: usize, text_width: usize) {
         if key.kind != KeyEventKind::Press {
             return;
         }
         self.status_msg.clear();
 
         match self.mode {
-            Mode::Normal => self.handle_normal(key, viewport_height),
+            Mode::Normal => self.handle_normal(key, viewport_height, text_width),
             Mode::Insert => self.handle_insert(key, viewport_height),
-            Mode::Visual => self.handle_visual(key, viewport_height),
+            Mode::Visual | Mode::VisualLine => self.handle_visual(key, viewport_height),
             Mode::Command => self.handle_command(key),
             Mode::Search => self.handle_search(key),
         }
     }
 
-    fn handle_normal(&mut self, key: KeyEvent, viewport_height: usize) {
+    fn handle_normal(&mut self, key: KeyEvent, viewport_height: usize, text_width: usize) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
 
+        // Pending single-character replacement (`r<char>`) or two-key sequences (`gg`, `dd`, `dw`, `db`, `cc`, `cw`, `cb`, `yy`, `zz`)
         if let Some(pending) = self.pending_key.take() {
+            if pending == 'r' {
+                if let KeyCode::Char(c) = key.code
+                    && !ctrl
+                {
+                    let count = self.take_count();
+                    for _ in 0..count {
+                        let (line, col) = self.editor.cursor_line_col();
+                        if col < self.editor.line_display_len(line) {
+                            self.editor.apply(Command::DeleteForward);
+                            self.editor.apply(Command::InsertChar(c));
+                            self.move_normal(Motion::Left);
+                        }
+                    }
+                } else {
+                    self.count_buf = 0;
+                }
+                return;
+            }
+
             match (pending, key.code) {
                 ('g', KeyCode::Char('g')) => {
-                    self.editor.apply(Command::Move {
-                        motion: Motion::DocStart,
-                        extend_selection: false,
+                    let target = self
+                        .take_explicit_count()
+                        .map(|n| n.saturating_sub(1))
+                        .unwrap_or(0);
+                    self.move_normal(Motion::LineCol {
+                        line: target,
+                        col: 0,
                     });
                     return;
                 }
                 ('d', KeyCode::Char('d')) => {
-                    let (line, _) = self.editor.cursor_line_col();
-                    if let Some(text) = self.editor.line_display(line) {
-                        self.copy_to_clipboard(format!(
-                            "{text}{}",
-                            self.editor.line_ending().as_str()
-                        ));
+                    let count = self.take_count();
+                    let (start_line, _) = self.editor.cursor_line_col();
+                    let nl = self.editor.line_ending().as_str();
+                    let mut yanked = String::new();
+                    for i in 0..count {
+                        if let Some(text) = self.editor.line_display(start_line + i) {
+                            yanked.push_str(&text);
+                            yanked.push_str(nl);
+                        }
                     }
-                    self.editor.apply(Command::DeleteLine);
+                    if !yanked.is_empty() {
+                        self.copy_to_clipboard(yanked, true);
+                    }
+                    for _ in 0..count {
+                        self.editor.apply(Command::DeleteLine);
+                    }
                     return;
                 }
-                _ => {}
+                ('d', KeyCode::Char('w')) => {
+                    let count = self.take_count();
+                    for _ in 0..count {
+                        self.editor.apply(Command::DeleteWordForward);
+                    }
+                    return;
+                }
+                ('d', KeyCode::Char('b')) => {
+                    let count = self.take_count();
+                    for _ in 0..count {
+                        self.editor.apply(Command::DeleteWordBackward);
+                    }
+                    return;
+                }
+                ('c', KeyCode::Char('c')) => {
+                    self.count_buf = 0;
+                    self.move_normal(Motion::LineStart);
+                    self.move_visual(Motion::LineEnd);
+                    if !self.editor.selection().is_empty() {
+                        self.editor.apply(Command::DeleteBackward);
+                    }
+                    self.mode = Mode::Insert;
+                    return;
+                }
+                ('c', KeyCode::Char('w')) => {
+                    let count = self.take_count();
+                    for _ in 0..count {
+                        self.editor.apply(Command::DeleteWordForward);
+                    }
+                    self.mode = Mode::Insert;
+                    return;
+                }
+                ('c', KeyCode::Char('b')) => {
+                    let count = self.take_count();
+                    for _ in 0..count {
+                        self.editor.apply(Command::DeleteWordBackward);
+                    }
+                    self.mode = Mode::Insert;
+                    return;
+                }
+                ('y', KeyCode::Char('y')) => {
+                    let count = self.take_count();
+                    let (start_line, _) = self.editor.cursor_line_col();
+                    let nl = self.editor.line_ending().as_str();
+                    let mut yanked = String::new();
+                    let mut lines_yanked = 0;
+                    for i in 0..count {
+                        if let Some(text) = self.editor.line_display(start_line + i) {
+                            yanked.push_str(&text);
+                            yanked.push_str(nl);
+                            lines_yanked += 1;
+                        }
+                    }
+                    if !yanked.is_empty() {
+                        self.copy_to_clipboard(yanked, true);
+                        self.status_msg = format!("Yanked {lines_yanked} line(s)");
+                    }
+                    return;
+                }
+                ('z', KeyCode::Char('z')) => {
+                    self.count_buf = 0;
+                    let vrows = self.build_visual_rows(text_width);
+                    let (cur_vrow, _) = self.cursor_visual_pos(&vrows);
+                    self.scroll_y = cur_vrow.saturating_sub(viewport_height / 2);
+                    return;
+                }
+                _ => {
+                    self.count_buf = 0;
+                }
             }
         }
 
         if ctrl {
+            self.count_buf = 0;
             match key.code {
                 KeyCode::Char('r') => self.editor.apply(Command::Redo),
                 KeyCode::Char('u') => self.editor.apply(Command::Move {
@@ -146,84 +286,298 @@ impl TuiApp {
                     motion: Motion::PageDown((viewport_height / 2).max(1) as u16),
                     extend_selection: false,
                 }),
+                KeyCode::Char('f') => {
+                    self.move_normal(Motion::PageDown(viewport_height.max(1) as u16))
+                }
+                KeyCode::Char('b') => {
+                    self.move_normal(Motion::PageUp(viewport_height.max(1) as u16))
+                }
                 KeyCode::Char('s') => self.try_save(),
                 _ => {}
             }
             return;
         }
 
+        // Numeric count prefix
+        if let KeyCode::Char(c) = key.code
+            && c.is_ascii_digit()
+            && (c != '0' || self.count_buf > 0)
+        {
+            self.push_count_digit(c);
+            return;
+        }
+
         match key.code {
-            KeyCode::Char('h') | KeyCode::Left => self.move_normal(Motion::Left),
-            KeyCode::Char('l') | KeyCode::Right => self.move_normal(Motion::Right),
-            KeyCode::Char('k') | KeyCode::Up => self.move_normal(Motion::Up),
-            KeyCode::Char('j') | KeyCode::Down => self.move_normal(Motion::Down),
-            KeyCode::Char('w') => self.move_normal(Motion::WordRight),
-            KeyCode::Char('b') => self.move_normal(Motion::WordLeft),
-            KeyCode::Char('0') | KeyCode::Home => self.move_normal(Motion::LineStart),
-            KeyCode::Char('$') | KeyCode::End => self.move_normal(Motion::LineEnd),
-            KeyCode::Char('G') => self.move_normal(Motion::DocEnd),
-            KeyCode::PageUp => self.move_normal(Motion::PageUp(viewport_height.max(1) as u16)),
-            KeyCode::PageDown => self.move_normal(Motion::PageDown(viewport_height.max(1) as u16)),
-            KeyCode::Char('g') => self.pending_key = Some('g'),
-            KeyCode::Char('d') => self.pending_key = Some('d'),
-            KeyCode::Char('x') | KeyCode::Delete => self.editor.apply(Command::DeleteForward),
-            KeyCode::Char('u') => self.editor.apply(Command::Undo),
-            KeyCode::Char('p') => {
-                let text = self.paste_text();
-                if !text.is_empty() {
-                    self.editor.apply(Command::InsertText(text));
+            KeyCode::Esc => {
+                self.count_buf = 0;
+                self.editor.apply(Command::ClearSelection);
+            }
+            KeyCode::Char('h') | KeyCode::Left => self.repeat_motion(Motion::Left, false),
+            KeyCode::Char('l') | KeyCode::Right => self.repeat_motion(Motion::Right, false),
+            KeyCode::Char('k') | KeyCode::Up => self.repeat_motion(Motion::Up, false),
+            KeyCode::Char('j') | KeyCode::Down => self.repeat_motion(Motion::Down, false),
+            KeyCode::Char('w') => self.repeat_motion(Motion::WordRight, false),
+            KeyCode::Char('b') => self.repeat_motion(Motion::WordLeft, false),
+            KeyCode::Char('0') | KeyCode::Home => {
+                self.count_buf = 0;
+                self.move_normal(Motion::LineStart);
+            }
+            KeyCode::Char('^') => {
+                self.count_buf = 0;
+                self.move_first_non_blank(false);
+            }
+            KeyCode::Char('$') | KeyCode::End => {
+                self.count_buf = 0;
+                self.move_normal(Motion::LineEnd);
+            }
+            KeyCode::Char('G') => {
+                if let Some(n) = self.take_explicit_count() {
+                    self.move_normal(Motion::LineCol {
+                        line: n.saturating_sub(1),
+                        col: 0,
+                    });
+                } else {
+                    self.move_normal(Motion::DocEnd);
                 }
             }
-            KeyCode::Char('i') => self.mode = Mode::Insert,
+            KeyCode::PageUp => {
+                self.count_buf = 0;
+                self.move_normal(Motion::PageUp(viewport_height.max(1) as u16));
+            }
+            KeyCode::PageDown => {
+                self.count_buf = 0;
+                self.move_normal(Motion::PageDown(viewport_height.max(1) as u16));
+            }
+            KeyCode::Char('g') => self.pending_key = Some('g'),
+            KeyCode::Char('d') => self.pending_key = Some('d'),
+            KeyCode::Char('c') => self.pending_key = Some('c'),
+            KeyCode::Char('y') => self.pending_key = Some('y'),
+            KeyCode::Char('z') => self.pending_key = Some('z'),
+            KeyCode::Char('r') => self.pending_key = Some('r'),
+            KeyCode::Char('D') => {
+                self.count_buf = 0;
+                self.delete_to_line_end();
+            }
+            KeyCode::Char('C') => {
+                self.count_buf = 0;
+                self.delete_to_line_end();
+                self.mode = Mode::Insert;
+            }
+            KeyCode::Char('x') | KeyCode::Delete => {
+                let count = self.take_count();
+                for _ in 0..count {
+                    self.editor.apply(Command::DeleteForward);
+                }
+            }
+            KeyCode::Char('u') => {
+                let count = self.take_count();
+                for _ in 0..count {
+                    self.editor.apply(Command::Undo);
+                }
+            }
+            KeyCode::Char('p') => {
+                let count = self.take_count();
+                let text = self.paste_text();
+                if !text.is_empty() {
+                    for _ in 0..count {
+                        if self.yank_linewise {
+                            self.move_normal(Motion::LineEnd);
+                            self.editor.apply(Command::InsertNewline);
+                            let trimmed = text.trim_end_matches(['\r', '\n']);
+                            if !trimmed.is_empty() {
+                                self.editor.apply(Command::InsertText(trimmed.to_owned()));
+                            }
+                            self.move_normal(Motion::LineStart);
+                        } else {
+                            self.move_normal(Motion::Right);
+                            self.editor.apply(Command::InsertText(text.clone()));
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('P') => {
+                let count = self.take_count();
+                let text = self.paste_text();
+                if !text.is_empty() {
+                    for _ in 0..count {
+                        if self.yank_linewise {
+                            self.move_normal(Motion::LineStart);
+                            let trimmed = text.trim_end_matches(['\r', '\n']);
+                            if !trimmed.is_empty() {
+                                self.editor.apply(Command::InsertText(trimmed.to_owned()));
+                            }
+                            self.editor.apply(Command::InsertNewline);
+                            self.move_normal(Motion::Up);
+                            self.move_normal(Motion::LineStart);
+                        } else {
+                            self.editor.apply(Command::InsertText(text.clone()));
+                        }
+                    }
+                }
+            }
+            KeyCode::Char('i') => {
+                self.count_buf = 0;
+                self.mode = Mode::Insert;
+            }
             KeyCode::Char('a') => {
+                self.count_buf = 0;
                 self.move_normal(Motion::Right);
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('I') => {
-                self.move_normal(Motion::LineStart);
+                self.count_buf = 0;
+                self.move_first_non_blank(false);
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('A') => {
+                self.count_buf = 0;
                 self.move_normal(Motion::LineEnd);
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('o') => {
+                self.count_buf = 0;
                 self.move_normal(Motion::LineEnd);
                 self.editor.apply(Command::InsertNewline);
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('O') => {
+                self.count_buf = 0;
                 self.move_normal(Motion::LineStart);
                 self.editor.apply(Command::InsertNewline);
                 self.move_normal(Motion::Up);
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('v') => {
+                self.count_buf = 0;
+                self.visual_line_anchor = None;
                 self.editor.apply(Command::ClearSelection);
                 self.mode = Mode::Visual;
             }
+            KeyCode::Char('V') => {
+                self.count_buf = 0;
+                let (line, _) = self.editor.cursor_line_col();
+                self.visual_line_anchor = Some(line);
+                self.editor.apply(Command::SelectLineAt { line });
+                self.mode = Mode::VisualLine;
+            }
             KeyCode::Char('/') => {
+                self.count_buf = 0;
                 self.search_buf.clear();
+                self.search_backward = false;
                 self.mode = Mode::Search;
             }
+            KeyCode::Char('?') => {
+                self.count_buf = 0;
+                self.search_buf.clear();
+                self.search_backward = true;
+                self.mode = Mode::Search;
+            }
+            KeyCode::Char('*') => {
+                self.count_buf = 0;
+                let (line, col) = self.editor.cursor_line_col();
+                self.editor.apply(Command::SelectWordAt { line, col });
+                if let Some(word) = self.editor.selected_text() {
+                    let trimmed = word.trim();
+                    if !trimmed.is_empty() {
+                        self.last_search = trimmed.to_owned();
+                        self.search_backward = false;
+                        self.editor.find_next(&self.last_search, false);
+                    }
+                }
+            }
             KeyCode::Char('n') => {
-                if !self.last_search.is_empty() && !self.editor.find_next(&self.last_search, false)
-                {
-                    self.status_msg = format!("Pattern not found: {}", self.last_search);
+                let count = self.take_count();
+                if !self.last_search.is_empty() {
+                    for _ in 0..count {
+                        let found = if self.search_backward {
+                            self.editor.find_prev(&self.last_search, false)
+                        } else {
+                            self.editor.find_next(&self.last_search, false)
+                        };
+                        if !found {
+                            self.status_msg = format!("Pattern not found: {}", self.last_search);
+                            break;
+                        }
+                    }
                 }
             }
             KeyCode::Char('N') => {
-                if !self.last_search.is_empty() && !self.editor.find_prev(&self.last_search, false)
-                {
-                    self.status_msg = format!("Pattern not found: {}", self.last_search);
+                let count = self.take_count();
+                if !self.last_search.is_empty() {
+                    for _ in 0..count {
+                        let found = if self.search_backward {
+                            self.editor.find_next(&self.last_search, false)
+                        } else {
+                            self.editor.find_prev(&self.last_search, false)
+                        };
+                        if !found {
+                            self.status_msg = format!("Pattern not found: {}", self.last_search);
+                            break;
+                        }
+                    }
                 }
             }
             KeyCode::Char(':') => {
+                self.count_buf = 0;
                 self.command_buf.clear();
                 self.mode = Mode::Command;
             }
-            _ => {}
+            _ => {
+                self.count_buf = 0;
+            }
         }
+    }
+
+    fn delete_to_line_end(&mut self) {
+        self.editor.apply(Command::ClearSelection);
+        self.move_visual(Motion::LineEnd);
+        if let Some(sel) = self.editor.selected_text() {
+            self.copy_to_clipboard(sel, false);
+            self.editor.apply(Command::DeleteBackward);
+        }
+    }
+
+    fn move_first_non_blank(&mut self, extend: bool) {
+        let (line, _) = self.editor.cursor_line_col();
+        let text = self.editor.line_display(line).unwrap_or_default();
+        let col = text.chars().position(|c| !c.is_whitespace()).unwrap_or(0);
+        self.editor.apply(Command::Move {
+            motion: Motion::LineCol { line, col },
+            extend_selection: extend,
+        });
+    }
+
+    fn repeat_motion(&mut self, motion: Motion, extend: bool) {
+        let count = self.take_count();
+        for _ in 0..count {
+            self.editor.apply(Command::Move {
+                motion,
+                extend_selection: extend,
+            });
+        }
+    }
+
+    fn sync_visual_line_selection(&mut self, target_line: usize) {
+        let anchor_line = self.visual_line_anchor.unwrap_or(target_line);
+        let max_line = self.editor.len_lines().saturating_sub(1);
+        let a = anchor_line.min(max_line);
+        let b = target_line.min(max_line);
+        let (start_line, end_line) = if a <= b { (a, b) } else { (b, a) };
+        let end_col = self.editor.line_display_len(end_line);
+        self.editor.apply(Command::Move {
+            motion: Motion::LineCol {
+                line: start_line,
+                col: 0,
+            },
+            extend_selection: false,
+        });
+        self.editor.apply(Command::Move {
+            motion: Motion::LineCol {
+                line: end_line,
+                col: end_col,
+            },
+            extend_selection: true,
+        });
     }
 
     fn handle_insert(&mut self, key: KeyEvent, viewport_height: usize) {
@@ -267,38 +621,177 @@ impl TuiApp {
     }
 
     fn handle_visual(&mut self, key: KeyEvent, viewport_height: usize) {
+        let is_line_mode = self.mode == Mode::VisualLine;
+
+        if key.modifiers.contains(KeyModifiers::CONTROL) {
+            self.count_buf = 0;
+            let delta: isize = match key.code {
+                KeyCode::Char('u') => -((viewport_height / 2).max(1) as isize),
+                KeyCode::Char('d') => (viewport_height / 2).max(1) as isize,
+                KeyCode::Char('b') => -(viewport_height.max(1) as isize),
+                KeyCode::Char('f') => viewport_height.max(1) as isize,
+                _ => return,
+            };
+            if is_line_mode {
+                let (cur_line, _) = self.editor.cursor_line_col();
+                let next = if delta < 0 {
+                    cur_line.saturating_sub(delta.unsigned_abs())
+                } else {
+                    cur_line.saturating_add(delta as usize)
+                };
+                self.sync_visual_line_selection(next);
+            } else if delta < 0 {
+                self.move_visual(Motion::PageUp(delta.unsigned_abs() as u16));
+            } else {
+                self.move_visual(Motion::PageDown(delta as u16));
+            }
+            return;
+        }
+
+        if let KeyCode::Char(c) = key.code
+            && c.is_ascii_digit()
+            && (c != '0' || self.count_buf > 0)
+        {
+            self.push_count_digit(c);
+            return;
+        }
+
         match key.code {
-            KeyCode::Esc | KeyCode::Char('v') => {
+            KeyCode::Esc => {
+                self.count_buf = 0;
+                self.visual_line_anchor = None;
                 self.editor.apply(Command::ClearSelection);
                 self.mode = Mode::Normal;
             }
-            KeyCode::Char('h') | KeyCode::Left => self.move_visual(Motion::Left),
-            KeyCode::Char('l') | KeyCode::Right => self.move_visual(Motion::Right),
-            KeyCode::Char('k') | KeyCode::Up => self.move_visual(Motion::Up),
-            KeyCode::Char('j') | KeyCode::Down => self.move_visual(Motion::Down),
-            KeyCode::Char('w') => self.move_visual(Motion::WordRight),
-            KeyCode::Char('b') => self.move_visual(Motion::WordLeft),
-            KeyCode::Char('0') | KeyCode::Home => self.move_visual(Motion::LineStart),
-            KeyCode::Char('$') | KeyCode::End => self.move_visual(Motion::LineEnd),
-            KeyCode::Char('G') => self.move_visual(Motion::DocEnd),
-            KeyCode::PageUp => self.move_visual(Motion::PageUp(viewport_height.max(1) as u16)),
-            KeyCode::PageDown => self.move_visual(Motion::PageDown(viewport_height.max(1) as u16)),
+            KeyCode::Char('v') if !is_line_mode => {
+                self.count_buf = 0;
+                self.editor.apply(Command::ClearSelection);
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Char('V') if is_line_mode => {
+                self.count_buf = 0;
+                self.visual_line_anchor = None;
+                self.editor.apply(Command::ClearSelection);
+                self.mode = Mode::Normal;
+            }
+            KeyCode::Char('k') | KeyCode::Up => {
+                if is_line_mode {
+                    let count = self.take_count();
+                    let (cur_line, _) = self.editor.cursor_line_col();
+                    self.sync_visual_line_selection(cur_line.saturating_sub(count));
+                } else {
+                    self.repeat_motion(Motion::Up, true);
+                }
+            }
+            KeyCode::Char('j') | KeyCode::Down => {
+                if is_line_mode {
+                    let count = self.take_count();
+                    let (cur_line, _) = self.editor.cursor_line_col();
+                    self.sync_visual_line_selection(cur_line.saturating_add(count));
+                } else {
+                    self.repeat_motion(Motion::Down, true);
+                }
+            }
+            KeyCode::Char('h') | KeyCode::Left if !is_line_mode => {
+                self.repeat_motion(Motion::Left, true);
+            }
+            KeyCode::Char('l') | KeyCode::Right if !is_line_mode => {
+                self.repeat_motion(Motion::Right, true);
+            }
+            KeyCode::Char('w') if !is_line_mode => self.repeat_motion(Motion::WordRight, true),
+            KeyCode::Char('b') if !is_line_mode => self.repeat_motion(Motion::WordLeft, true),
+            KeyCode::Char('0') | KeyCode::Home if !is_line_mode => {
+                self.count_buf = 0;
+                self.move_visual(Motion::LineStart);
+            }
+            KeyCode::Char('^') if !is_line_mode => {
+                self.count_buf = 0;
+                self.move_first_non_blank(true);
+            }
+            KeyCode::Char('$') | KeyCode::End if !is_line_mode => {
+                self.count_buf = 0;
+                self.move_visual(Motion::LineEnd);
+            }
+            KeyCode::Char('G') => {
+                if is_line_mode {
+                    let target = self
+                        .take_explicit_count()
+                        .map(|n| n.saturating_sub(1))
+                        .unwrap_or_else(|| self.editor.len_lines().saturating_sub(1));
+                    self.sync_visual_line_selection(target);
+                } else if let Some(n) = self.take_explicit_count() {
+                    self.move_visual(Motion::LineCol {
+                        line: n.saturating_sub(1),
+                        col: 0,
+                    });
+                } else {
+                    self.move_visual(Motion::DocEnd);
+                }
+            }
+            KeyCode::PageUp => {
+                self.count_buf = 0;
+                if is_line_mode {
+                    let (cur_line, _) = self.editor.cursor_line_col();
+                    self.sync_visual_line_selection(
+                        cur_line.saturating_sub(viewport_height.max(1)),
+                    );
+                } else {
+                    self.move_visual(Motion::PageUp(viewport_height.max(1) as u16));
+                }
+            }
+            KeyCode::PageDown => {
+                self.count_buf = 0;
+                if is_line_mode {
+                    let (cur_line, _) = self.editor.cursor_line_col();
+                    self.sync_visual_line_selection(
+                        cur_line.saturating_add(viewport_height.max(1)),
+                    );
+                } else {
+                    self.move_visual(Motion::PageDown(viewport_height.max(1) as u16));
+                }
+            }
             KeyCode::Char('y') => {
+                self.count_buf = 0;
                 if let Some(sel) = self.editor.selected_text() {
-                    self.copy_to_clipboard(sel);
+                    let text = if is_line_mode {
+                        format!("{sel}{}", self.editor.line_ending().as_str())
+                    } else {
+                        sel
+                    };
+                    self.copy_to_clipboard(text, is_line_mode);
                     self.status_msg = "Yanked selection".to_owned();
                 }
+                self.visual_line_anchor = None;
                 self.editor.apply(Command::ClearSelection);
                 self.mode = Mode::Normal;
             }
             KeyCode::Char('d') | KeyCode::Char('x') | KeyCode::Backspace | KeyCode::Delete => {
+                self.count_buf = 0;
                 if let Some(sel) = self.editor.selected_text() {
-                    self.copy_to_clipboard(sel);
+                    let text = if is_line_mode {
+                        format!("{sel}{}", self.editor.line_ending().as_str())
+                    } else {
+                        sel
+                    };
+                    self.copy_to_clipboard(text, is_line_mode);
                 }
-                self.editor.apply(Command::DeleteBackward);
+                if is_line_mode {
+                    let sel = self.editor.selection();
+                    let (sl, _) = self.editor.char_to_line_col(sel.start());
+                    let (el, _) = self.editor.char_to_line_col(sel.end());
+                    self.move_normal(Motion::LineCol { line: sl, col: 0 });
+                    for _ in sl..=el {
+                        self.editor.apply(Command::DeleteLine);
+                    }
+                } else {
+                    self.editor.apply(Command::DeleteBackward);
+                }
+                self.visual_line_anchor = None;
                 self.mode = Mode::Normal;
             }
-            _ => {}
+            _ => {
+                self.count_buf = 0;
+            }
         }
     }
 
@@ -318,7 +811,12 @@ impl TuiApp {
                 self.mode = Mode::Normal;
                 if !query.is_empty() {
                     self.last_search = query;
-                    if !self.editor.find_next(&self.last_search, false) {
+                    let found = if self.search_backward {
+                        self.editor.find_prev(&self.last_search, false)
+                    } else {
+                        self.editor.find_next(&self.last_search, false)
+                    };
+                    if !found {
                         self.status_msg = format!("Pattern not found: {}", self.last_search);
                     }
                 }
@@ -576,8 +1074,7 @@ fn run_loop(
         let total_lines = app.editor.len_lines().max(1);
         let gutter_width = total_lines.to_string().len().max(3);
         let viewport_height = area.height.saturating_sub(2) as usize;
-        // Reserve 1 col for vertical scrollbar
-        let text_width = (area.width as usize).saturating_sub(gutter_width + 2);
+        let text_width = (area.width as usize).saturating_sub(gutter_width + 1);
         let vrows = app.build_visual_rows(text_width);
         app.update_scroll(&vrows, viewport_height, text_width);
 
@@ -591,12 +1088,7 @@ fn run_loop(
                 ])
                 .split(frame.area());
 
-            let editor_chunks = Layout::default()
-                .direction(Direction::Horizontal)
-                .constraints([Constraint::Min(1), Constraint::Length(1)])
-                .split(chunks[0]);
-
-            let visible_rows = editor_chunks[0].height as usize;
+            let visible_rows = chunks[0].height as usize;
 
             let sel = app.editor.selection();
             let sel_bounds = if sel.is_empty() {
@@ -607,6 +1099,22 @@ fn run_loop(
                     app.editor.char_to_line_col(sel.end()),
                 ))
             };
+
+            let search_matches: Vec<((usize, usize), (usize, usize))> =
+                if !app.last_search.is_empty() {
+                    app.editor
+                        .find_all(&app.last_search, false)
+                        .into_iter()
+                        .map(|m| {
+                            (
+                                app.editor.char_to_line_col(m.start),
+                                app.editor.char_to_line_col(m.end),
+                            )
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
 
             let mut lines = Vec::with_capacity(visible_rows);
             for screen_row in 0..visible_rows {
@@ -634,6 +1142,26 @@ fn run_loop(
                     let mut spans =
                         vec![Span::styled(gutter, Style::default().fg(Color::DarkGray))];
 
+                    // Per-character styling for selection + search highlights
+                    let seg_len = seg_end.saturating_sub(seg_start);
+                    let mut styles = vec![Style::default(); seg_len];
+
+                    for &((ml, mc_start), (ml_end, mc_end)) in &search_matches {
+                        if vrow.line_idx >= ml && vrow.line_idx <= ml_end {
+                            let m_from = if vrow.line_idx == ml { mc_start } else { 0 };
+                            let m_to = if vrow.line_idx == ml_end {
+                                mc_end
+                            } else {
+                                chars.len()
+                            };
+                            let vis_from = m_from.max(seg_start).min(seg_end);
+                            let vis_to = m_to.max(vis_from).min(seg_end);
+                            for slot in &mut styles[(vis_from - seg_start)..(vis_to - seg_start)] {
+                                *slot = Style::default().bg(Color::Yellow).fg(Color::Black);
+                            }
+                        }
+                    }
+
                     if let Some(((sl, sc), (el, ec))) = sel_bounds
                         && vrow.line_idx >= sl
                         && vrow.line_idx <= el
@@ -642,24 +1170,22 @@ fn run_loop(
                         let s_to = if vrow.line_idx == el { ec } else { chars.len() };
                         let vis_from = s_from.max(seg_start).min(seg_end);
                         let vis_to = s_to.max(vis_from).min(seg_end);
-                        let before: String = chars[seg_start..vis_from].iter().collect();
-                        let mid: String = chars[vis_from..vis_to].iter().collect();
-                        let after: String = chars[vis_to..seg_end].iter().collect();
-                        if !before.is_empty() {
-                            spans.push(Span::raw(before));
+                        for slot in &mut styles[(vis_from - seg_start)..(vis_to - seg_start)] {
+                            *slot = Style::default().bg(Color::Blue).fg(Color::White);
                         }
-                        if !mid.is_empty() {
-                            spans.push(Span::styled(
-                                mid,
-                                Style::default().bg(Color::Blue).fg(Color::White),
-                            ));
+                    }
+
+                    // Coalesce adjacent chars with identical styles into spans
+                    let mut i = 0;
+                    while i < seg_len {
+                        let st = styles[i];
+                        let mut j = i + 1;
+                        while j < seg_len && styles[j] == st {
+                            j += 1;
                         }
-                        if !after.is_empty() {
-                            spans.push(Span::raw(after));
-                        }
-                    } else {
-                        let slice: String = chars[seg_start..seg_end].iter().collect();
-                        spans.push(Span::raw(slice));
+                        let run: String = chars[seg_start + i..seg_start + j].iter().collect();
+                        spans.push(Span::styled(run, st));
+                        i = j;
                     }
 
                     lines.push(Line::from(spans));
@@ -671,17 +1197,7 @@ fn run_loop(
                 }
             }
 
-            frame.render_widget(Paragraph::new(lines), editor_chunks[0]);
-
-            // Vertical scrollbar
-            let mut sb_state = ScrollbarState::new(vrows.len()).position(app.scroll_y);
-            frame.render_stateful_widget(
-                Scrollbar::new(ScrollbarOrientation::VerticalRight)
-                    .begin_symbol(None)
-                    .end_symbol(None),
-                editor_chunks[1],
-                &mut sb_state,
-            );
+            frame.render_widget(Paragraph::new(lines), chunks[0]);
 
             // Status bar
             let (cur_line, cur_col) = app.editor.cursor_line_col();
@@ -691,7 +1207,13 @@ fn run_loop(
                 .map(|p| p.display().to_string())
                 .unwrap_or_else(|| "[No Name]".to_owned());
             let dirty = if app.editor.is_dirty() { " [+]" } else { "" };
-            let status_left = format!(" {} | {file_name}{dirty}", app.mode.label());
+            let pending = match (app.count_buf > 0, app.pending_key) {
+                (true, Some(k)) => format!(" [{}{k}]", app.count_buf),
+                (true, None) => format!(" [{}]", app.count_buf),
+                (false, Some(k)) => format!(" [{k}]"),
+                (false, None) => String::new(),
+            };
+            let status_left = format!(" {} | {file_name}{dirty}{pending}", app.mode.label());
             let status_right = format!(
                 "{} | {} | {} | Ln {}, Col {} ",
                 if app.word_wrap { "Wrap" } else { "NoWrap" },
@@ -716,7 +1238,10 @@ fn run_loop(
             // Command / search / message bar
             let bottom_text = match app.mode {
                 Mode::Command => format!(":{}", app.command_buf),
-                Mode::Search => format!("/{}", app.search_buf),
+                Mode::Search => {
+                    let prefix = if app.search_backward { '?' } else { '/' };
+                    format!("{prefix}{}", app.search_buf)
+                }
                 _ => app.status_msg.clone(),
             };
             frame.render_widget(Paragraph::new(bottom_text), chunks[2]);
@@ -747,16 +1272,15 @@ fn run_loop(
                     };
                     let screen_x = (gutter_width + 1 + col_offset) as u16;
                     frame.set_cursor_position((
-                        editor_chunks[0].x + screen_x.min(editor_chunks[0].width.saturating_sub(1)),
-                        editor_chunks[0].y
-                            + screen_y.min(editor_chunks[0].height.saturating_sub(1)),
+                        chunks[0].x + screen_x.min(chunks[0].width.saturating_sub(1)),
+                        chunks[0].y + screen_y.min(chunks[0].height.saturating_sub(1)),
                     ));
                 }
             }
         })?;
 
         if let Event::Key(key) = event::read()? {
-            app.handle_key(key, viewport_height);
+            app.handle_key(key, viewport_height, text_width);
         }
     }
     Ok(())
