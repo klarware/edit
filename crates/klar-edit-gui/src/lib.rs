@@ -19,6 +19,7 @@ const BASE_FONT_SIZE: f32 = 14.0;
 const MIN_FONT_SIZE: f32 = 10.0;
 const MAX_FONT_SIZE: f32 = 32.0;
 const HACK_REGULAR_BYTES: &[u8] = include_bytes!("../assets/fonts/Hack-Regular.ttf");
+const ICON_RGBA_64: &[u8] = include_bytes!("../assets/klar-edit-64.rgba");
 const EDITOR_FONT: Font = Font::with_name("Hack");
 const TAB_WIDTH: usize = 4;
 const GUTTER_PADDING: f32 = 10.0;
@@ -2036,10 +2037,15 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
 /// Launch the cross-platform `iced` GUI frontend.
 pub fn run(editor: Editor) -> iced::Result {
     let initial = GuiApp::new(editor);
+    let icon = window::icon::from_rgba(ICON_RGBA_64.to_vec(), 64, 64).ok();
     iced::application(GuiApp::title, GuiApp::update, GuiApp::view)
         .subscription(GuiApp::subscription)
         .theme(|_| Theme::Dark)
-        .exit_on_close_request(false)
+        .window(window::Settings {
+            icon,
+            exit_on_close_request: false,
+            ..window::Settings::default()
+        })
         .run_with(move || {
             (
                 initial,
