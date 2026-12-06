@@ -1,9 +1,31 @@
+#![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
+
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use clap::Parser;
 use klar_edit_core::{CoreError, Editor};
+
+#[cfg(target_os = "windows")]
+fn attach_parent_console_if_needed() {
+    let needs_console = std::env::args_os().skip(1).any(|arg| {
+        matches!(
+            arg.to_str(),
+            Some("--tui" | "--help" | "-h" | "--version" | "-V")
+        )
+    });
+    if needs_console {
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        unsafe extern "system" {
+            fn AttachConsole(dw_process_id: u32) -> i32;
+        }
+        // SAFETY: Standard Win32 kernel32 call; returns 0 if no parent console exists.
+        unsafe {
+            let _ = AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -21,6 +43,9 @@ struct Cli {
 }
 
 fn main() -> ExitCode {
+    #[cfg(target_os = "windows")]
+    attach_parent_console_if_needed();
+
     let cli = Cli::parse();
 
     let editor = match cli.file {
