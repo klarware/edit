@@ -54,6 +54,7 @@ struct TuiApp {
     pending_key: Option<char>,
     count_buf: usize,
     visual_line_anchor: Option<usize>,
+    visual_line_cursor: usize,
     command_buf: String,
     search_buf: String,
     last_search: String,
@@ -76,6 +77,7 @@ impl TuiApp {
             pending_key: None,
             count_buf: 0,
             visual_line_anchor: None,
+            visual_line_cursor: 0,
             command_buf: String::new(),
             search_buf: String::new(),
             last_search: String::new(),
@@ -122,14 +124,15 @@ impl TuiApp {
         }
     }
 
-    fn paste_text(&mut self) -> String {
+    fn paste_text(&mut self) -> (String, bool) {
         if let Some(cb) = self.clipboard.as_mut()
             && let Ok(text) = cb.get_text()
             && !text.is_empty()
         {
-            return text;
+            let linewise = self.yank_linewise && text == self.yank_buf;
+            return (text, linewise);
         }
-        self.yank_buf.clone()
+        (self.yank_buf.clone(), self.yank_linewise)
     }
 
     fn handle_key(&mut self, key: KeyEvent, viewport_height: usize, text_width: usize) {
@@ -157,13 +160,18 @@ impl TuiApp {
                     && !ctrl
                 {
                     let count = self.take_count();
-                    for _ in 0..count {
-                        let (line, col) = self.editor.cursor_line_col();
-                        if col < self.editor.line_display_len(line) {
-                            self.editor.apply(Command::DeleteForward);
-                            self.editor.apply(Command::InsertChar(c));
-                            self.move_normal(Motion::Left);
+                    let (line, col) = self.editor.cursor_line_col();
+                    let avail = self.editor.line_display_len(line).saturating_sub(col);
+                    let n = count.min(avail);
+                    if n > 0 {
+                        // Select n chars and replace atomically in a single undo step
+                        self.editor.apply(Command::ClearSelection);
+                        for _ in 0..n {
+                            self.move_visual(Motion::Right);
                         }
+                        let rep: String = std::iter::repeat_n(c, n).collect();
+                        self.editor.apply(Command::InsertText(rep));
+                        self.move_normal(Motion::Left);
                     }
                 } else {
                     self.count_buf = 0;
@@ -377,18 +385,21 @@ impl TuiApp {
             }
             KeyCode::Char('p') => {
                 let count = self.take_count();
-                let text = self.paste_text();
+                let (text, linewise) = self.paste_text();
                 if !text.is_empty() {
                     let nl = self.editor.line_ending().as_str().to_owned();
                     for _ in 0..count {
-                        if self.yank_linewise {
+                        if linewise {
                             self.move_normal(Motion::LineEnd);
-                            let trimmed = text.trim_end_matches(['\r', '\n']);
+                            let trimmed = strip_one_trailing_newline(&text);
                             self.editor
                                 .apply(Command::InsertText(format!("{nl}{trimmed}")));
                             self.move_normal(Motion::LineStart);
                         } else {
-                            self.move_normal(Motion::Right);
+                            let (line, col) = self.editor.cursor_line_col();
+                            if col < self.editor.line_display_len(line) {
+                                self.move_normal(Motion::Right);
+                            }
                             self.editor.apply(Command::InsertText(text.clone()));
                         }
                     }
@@ -396,13 +407,13 @@ impl TuiApp {
             }
             KeyCode::Char('P') => {
                 let count = self.take_count();
-                let text = self.paste_text();
+                let (text, linewise) = self.paste_text();
                 if !text.is_empty() {
                     let nl = self.editor.line_ending().as_str().to_owned();
                     for _ in 0..count {
-                        if self.yank_linewise {
+                        if linewise {
                             self.move_normal(Motion::LineStart);
-                            let trimmed = text.trim_end_matches(['\r', '\n']);
+                            let trimmed = strip_one_trailing_newline(&text);
                             self.editor
                                 .apply(Command::InsertText(format!("{trimmed}{nl}")));
                             self.move_normal(Motion::Up);
@@ -419,7 +430,10 @@ impl TuiApp {
             }
             KeyCode::Char('a') => {
                 self.count_buf = 0;
-                self.move_normal(Motion::Right);
+                let (line, col) = self.editor.cursor_line_col();
+                if col < self.editor.line_display_len(line) {
+                    self.move_normal(Motion::Right);
+                }
                 self.mode = Mode::Insert;
             }
             KeyCode::Char('I') => {
@@ -455,6 +469,7 @@ impl TuiApp {
                 self.count_buf = 0;
                 let (line, _) = self.editor.cursor_line_col();
                 self.visual_line_anchor = Some(line);
+                self.visual_line_cursor = line;
                 self.editor.apply(Command::SelectLineAt { line });
                 self.mode = Mode::VisualLine;
             }
@@ -479,7 +494,11 @@ impl TuiApp {
                     if !trimmed.is_empty() {
                         self.last_search = trimmed.to_owned();
                         self.search_backward = false;
-                        self.editor.find_next(&self.last_search, false);
+                        if self.editor.find_next(&self.last_search, false) {
+                            let start = self.editor.selection().start();
+                            let (l, c) = self.editor.char_to_line_col(start);
+                            self.move_normal(Motion::LineCol { line: l, col: c });
+                        }
                     }
                 }
             }
@@ -492,7 +511,11 @@ impl TuiApp {
                         } else {
                             self.editor.find_next(&self.last_search, false)
                         };
-                        if !found {
+                        if found {
+                            let start = self.editor.selection().start();
+                            let (l, c) = self.editor.char_to_line_col(start);
+                            self.move_normal(Motion::LineCol { line: l, col: c });
+                        } else {
                             self.status_msg = format!("Pattern not found: {}", self.last_search);
                             break;
                         }
@@ -508,7 +531,11 @@ impl TuiApp {
                         } else {
                             self.editor.find_prev(&self.last_search, false)
                         };
-                        if !found {
+                        if found {
+                            let start = self.editor.selection().start();
+                            let (l, c) = self.editor.char_to_line_col(start);
+                            self.move_normal(Motion::LineCol { line: l, col: c });
+                        } else {
                             self.status_msg = format!("Pattern not found: {}", self.last_search);
                             break;
                         }
@@ -556,11 +583,15 @@ impl TuiApp {
     }
 
     fn sync_visual_line_selection(&mut self, target_line: usize) {
-        let anchor_line = self.visual_line_anchor.unwrap_or(target_line);
         let max_line = self.editor.len_lines().saturating_sub(1);
-        let a = anchor_line.min(max_line);
-        let b = target_line.min(max_line);
-        let (start_line, end_line) = if a <= b { (a, b) } else { (b, a) };
+        let target = target_line.min(max_line);
+        self.visual_line_cursor = target;
+        let anchor_line = self.visual_line_anchor.unwrap_or(target).min(max_line);
+        let (start_line, end_line) = if anchor_line <= target {
+            (anchor_line, target)
+        } else {
+            (target, anchor_line)
+        };
         let end_col = self.editor.line_display_len(end_line);
         self.editor.apply(Command::Move {
             motion: Motion::LineCol {
@@ -586,7 +617,7 @@ impl TuiApp {
                 KeyCode::Char('z') => self.editor.apply(Command::Undo),
                 KeyCode::Char('y') => self.editor.apply(Command::Redo),
                 KeyCode::Char('v') => {
-                    let text = self.paste_text();
+                    let (text, _) = self.paste_text();
                     if !text.is_empty() {
                         self.editor.apply(Command::InsertText(text));
                     }
@@ -631,7 +662,7 @@ impl TuiApp {
                 _ => return,
             };
             if is_line_mode {
-                let (cur_line, _) = self.editor.cursor_line_col();
+                let cur_line = self.visual_line_cursor;
                 let next = if delta < 0 {
                     cur_line.saturating_sub(delta.unsigned_abs())
                 } else {
@@ -675,8 +706,8 @@ impl TuiApp {
             KeyCode::Char('k') | KeyCode::Up => {
                 if is_line_mode {
                     let count = self.take_count();
-                    let (cur_line, _) = self.editor.cursor_line_col();
-                    self.sync_visual_line_selection(cur_line.saturating_sub(count));
+                    let next = self.visual_line_cursor.saturating_sub(count);
+                    self.sync_visual_line_selection(next);
                 } else {
                     self.repeat_motion(Motion::Up, true);
                 }
@@ -684,8 +715,8 @@ impl TuiApp {
             KeyCode::Char('j') | KeyCode::Down => {
                 if is_line_mode {
                     let count = self.take_count();
-                    let (cur_line, _) = self.editor.cursor_line_col();
-                    self.sync_visual_line_selection(cur_line.saturating_add(count));
+                    let next = self.visual_line_cursor.saturating_add(count);
+                    self.sync_visual_line_selection(next);
                 } else {
                     self.repeat_motion(Motion::Down, true);
                 }
@@ -729,10 +760,10 @@ impl TuiApp {
             KeyCode::PageUp => {
                 self.count_buf = 0;
                 if is_line_mode {
-                    let (cur_line, _) = self.editor.cursor_line_col();
-                    self.sync_visual_line_selection(
-                        cur_line.saturating_sub(viewport_height.max(1)),
-                    );
+                    let next = self
+                        .visual_line_cursor
+                        .saturating_sub(viewport_height.max(1));
+                    self.sync_visual_line_selection(next);
                 } else {
                     self.move_visual(Motion::PageUp(viewport_height.max(1) as u16));
                 }
@@ -740,10 +771,10 @@ impl TuiApp {
             KeyCode::PageDown => {
                 self.count_buf = 0;
                 if is_line_mode {
-                    let (cur_line, _) = self.editor.cursor_line_col();
-                    self.sync_visual_line_selection(
-                        cur_line.saturating_add(viewport_height.max(1)),
-                    );
+                    let next = self
+                        .visual_line_cursor
+                        .saturating_add(viewport_height.max(1));
+                    self.sync_visual_line_selection(next);
                 } else {
                     self.move_visual(Motion::PageDown(viewport_height.max(1) as u16));
                 }
@@ -814,12 +845,18 @@ impl TuiApp {
                     } else {
                         self.editor.find_next(&self.last_search, false)
                     };
-                    if !found {
+                    if found {
+                        let start = self.editor.selection().start();
+                        let (l, c) = self.editor.char_to_line_col(start);
+                        self.move_normal(Motion::LineCol { line: l, col: c });
+                    } else {
                         self.status_msg = format!("Pattern not found: {}", self.last_search);
                     }
                 }
             }
-            KeyCode::Char(c) => self.search_buf.push(c),
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.search_buf.push(c);
+            }
             _ => {}
         }
     }
@@ -841,7 +878,9 @@ impl TuiApp {
                 self.mode = Mode::Normal;
                 self.execute_ex_command(&cmd);
             }
-            KeyCode::Char(c) => self.command_buf.push(c),
+            KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.command_buf.push(c);
+            }
             _ => {}
         }
     }
@@ -1247,22 +1286,34 @@ impl TuiApp {
     }
 }
 
+/// RAII guard that unconditionally restores terminal raw mode and alternate screen on drop/panic.
+struct TerminalGuard;
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(io::stdout(), LeaveAlternateScreen, crossterm::cursor::Show);
+    }
+}
+
+fn strip_one_trailing_newline(s: &str) -> &str {
+    s.strip_suffix("\r\n")
+        .or_else(|| s.strip_suffix('\n'))
+        .or_else(|| s.strip_suffix('\r'))
+        .unwrap_or(s)
+}
+
 /// Launch the Vim-style TUI frontend.
 pub fn run(editor: Editor) -> io::Result<()> {
     enable_raw_mode()?;
+    let _guard = TerminalGuard;
     let mut stdout = io::stdout();
     execute!(stdout, EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(stdout);
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = TuiApp::new(editor);
-    let res = run_loop(&mut terminal, &mut app);
-
-    disable_raw_mode()?;
-    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
-    terminal.show_cursor()?;
-
-    res
+    run_loop(&mut terminal, &mut app)
 }
 
 fn run_loop(
@@ -1406,7 +1457,9 @@ mod tests {
         press(&mut app, KeyCode::Char('/'));
         type_chars(&mut app, "foo");
         press(&mut app, KeyCode::Enter);
-        assert_eq!(app.editor.selected_text().as_deref(), Some("foo"));
+        // Cursor jumps to match start without leaving text selected in Normal mode
+        assert_eq!(app.editor.cursor_line_col(), (0, 0));
+        assert!(app.editor.selection().is_empty());
 
         // `:%s/foo/qux/g` replaces all
         press(&mut app, KeyCode::Char(':'));
@@ -1419,6 +1472,32 @@ mod tests {
         type_chars(&mut app, "noh");
         press(&mut app, KeyCode::Enter);
         assert!(app.last_search.is_empty());
+    }
+
+    #[test]
+    fn vim_visual_line_extends_upward_and_counted_replace_is_atomic() {
+        let mut app = test_app("l1\nl2\nl3\nl4\nl5");
+        type_chars(&mut app, "4G"); // on l4
+        press(&mut app, KeyCode::Char('V'));
+        press(&mut app, KeyCode::Char('k')); // l3..=l4
+        press(&mut app, KeyCode::Char('k')); // l2..=l4
+        press(&mut app, KeyCode::Char('d'));
+        assert_eq!(app.editor.text(), "l1\nl5");
+
+        // Counted replace `2rX` replaces 2 consecutive chars and undoes in 1 step
+        let mut app2 = test_app("abcd");
+        type_chars(&mut app2, "2rX");
+        assert_eq!(app2.editor.text(), "XXcd");
+        press(&mut app2, KeyCode::Char('u'));
+        assert_eq!(app2.editor.text(), "abcd");
+
+        // `a` at end of line stays on the same line (does not cross onto line 2)
+        let mut app3 = test_app("ab\ncd");
+        press(&mut app3, KeyCode::Char('$'));
+        press(&mut app3, KeyCode::Char('a'));
+        type_chars(&mut app3, "!");
+        press(&mut app3, KeyCode::Esc);
+        assert_eq!(app3.editor.text(), "ab!\ncd");
     }
 
     #[test]

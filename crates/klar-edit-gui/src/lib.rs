@@ -67,6 +67,7 @@ enum Message {
         captured: bool,
     },
     ModifiersChanged(Modifiers),
+    WindowResized(Size),
     FileDropped(PathBuf),
     ToggleMenu(MenuKind),
     HoverMenu(MenuKind),
@@ -140,6 +141,7 @@ struct GuiApp {
     word_wrap: bool,
     font_size: f32,
     char_width: f32,
+    window_size: Size,
     modifiers: Modifiers,
     open_menu: Option<MenuKind>,
     context_menu: Option<Point>,
@@ -167,6 +169,7 @@ impl GuiApp {
             word_wrap: false,
             font_size: BASE_FONT_SIZE,
             char_width: measure_editor_char_width(BASE_FONT_SIZE),
+            window_size: Size::new(1024.0, 768.0),
             modifiers: Modifiers::empty(),
             open_menu: None,
             context_menu: None,
@@ -205,24 +208,85 @@ impl GuiApp {
         format!("{name}{dirty} — Klar Edit")
     }
 
-    fn ensure_cursor_visible(&mut self, estimated_rows: usize, estimated_cols: usize) {
-        let (line, col) = self.editor.cursor_line_col();
-        if line < self.scroll_y {
-            self.scroll_y = line;
-        } else if line >= self.scroll_y + estimated_rows {
-            self.scroll_y = line + 1 - estimated_rows;
+    fn canvas_bounds(&self) -> Rectangle {
+        let chrome_h = 54.0
+            + if self.find_open {
+                if self.replace_open { 64.0 } else { 34.0 }
+            } else {
+                0.0
+            };
+        Rectangle::new(
+            Point::ORIGIN,
+            Size::new(
+                self.window_size.width.max(200.0),
+                (self.window_size.height - chrome_h).max(self.line_height() * 2.0),
+            ),
+        )
+    }
+
+    fn editor_canvas(&self) -> EditorCanvas<'_> {
+        EditorCanvas {
+            editor: &self.editor,
+            scroll_y: self.scroll_y,
+            scroll_x: self.scroll_x,
+            word_wrap: self.word_wrap,
+            shift_held: self.modifiers.shift(),
+            font_size: self.font_size,
+            line_height: self.line_height(),
+            char_width: self.char_width(),
+            highlight_query: if self.find_open && !self.find_query.is_empty() {
+                Some((&self.find_query, self.case_sensitive))
+            } else {
+                None
+            },
         }
+    }
+
+    fn ensure_cursor_visible(&mut self) {
+        let bounds = self.canvas_bounds();
+        let canvas = self.editor_canvas();
+        let vis_rows = canvas.visible_rows(bounds);
+        let vis_cols = canvas.cols_per_row(bounds);
+        let (line, col) = self.editor.cursor_line_col();
 
         if self.word_wrap {
+            let rows = canvas.build_visual_rows(bounds);
+            let line_text = self.editor.line_display(line).unwrap_or_default();
+            let raw_chars: Vec<char> = line_text.chars().collect();
+            let cur_vcol = char_col_to_visual_col(&raw_chars, col);
+            let cur_vrow = rows
+                .iter()
+                .enumerate()
+                .find(|(idx, r)| {
+                    if r.line_idx != line {
+                        return false;
+                    }
+                    let is_last = rows.get(idx + 1).is_none_or(|n| n.line_idx != line);
+                    cur_vcol >= r.start_vcol && (cur_vcol < r.end_vcol || is_last)
+                })
+                .map(|(idx, _)| idx)
+                .unwrap_or(0);
+
+            if cur_vrow < self.scroll_y {
+                self.scroll_y = cur_vrow;
+            } else if cur_vrow >= self.scroll_y + vis_rows {
+                self.scroll_y = cur_vrow + 1 - vis_rows;
+            }
             self.scroll_x = 0;
         } else {
+            if line < self.scroll_y {
+                self.scroll_y = line;
+            } else if line >= self.scroll_y + vis_rows {
+                self.scroll_y = line + 1 - vis_rows;
+            }
+
             let line_text = self.editor.line_display(line).unwrap_or_default();
             let chars: Vec<char> = line_text.chars().collect();
             let vcol = char_col_to_visual_col(&chars, col);
             if vcol < self.scroll_x {
                 self.scroll_x = vcol;
-            } else if vcol >= self.scroll_x + estimated_cols {
-                self.scroll_x = vcol + 1 - estimated_cols;
+            } else if vcol >= self.scroll_x + vis_cols {
+                self.scroll_x = vcol + 1 - vis_cols;
             }
         }
     }
@@ -234,7 +298,9 @@ impl GuiApp {
             | Message::CloseMenu
             | Message::OpenContextMenu(_)
             | Message::CloseContextMenu
-            | Message::ModifiersChanged(_) => {}
+            | Message::ModifiersChanged(_)
+            | Message::WindowResized(_)
+            | Message::KeyEvent { .. } => {}
             _ => {
                 self.open_menu = None;
                 self.context_menu = None;
@@ -248,6 +314,9 @@ impl GuiApp {
             }
             Message::ModifiersChanged(mods) => {
                 self.modifiers = mods;
+            }
+            Message::WindowResized(size) => {
+                self.window_size = size;
             }
             Message::FileDropped(path) => {
                 if self.editor.is_dirty() {
@@ -320,7 +389,7 @@ impl GuiApp {
                         },
                         extend_selection: false,
                     });
-                    self.ensure_cursor_visible(26, 70);
+                    self.ensure_cursor_visible();
                 }
                 self.goto_open = false;
                 self.find_focused = false;
@@ -343,7 +412,7 @@ impl GuiApp {
                     return task;
                 }
                 if !captured {
-                    self.ensure_cursor_visible(26, 70);
+                    self.ensure_cursor_visible();
                 }
             }
             Message::NewFile => {
@@ -417,7 +486,7 @@ impl GuiApp {
                     && !text.is_empty()
                 {
                     self.editor.apply(Command::InsertText(text));
-                    self.ensure_cursor_visible(26, 70);
+                    self.ensure_cursor_visible();
                 }
             }
             Message::DeleteSelection => {
@@ -428,17 +497,17 @@ impl GuiApp {
             }
             Message::Undo => {
                 self.editor.apply(Command::Undo);
-                self.ensure_cursor_visible(26, 70);
+                self.ensure_cursor_visible();
             }
             Message::Redo => {
                 self.editor.apply(Command::Redo);
-                self.ensure_cursor_visible(26, 70);
+                self.ensure_cursor_visible();
             }
             Message::ToggleWordWrap => {
                 self.word_wrap = !self.word_wrap;
                 self.scroll_x = 0;
                 self.scroll_y = 0;
-                self.ensure_cursor_visible(26, 70);
+                self.ensure_cursor_visible();
             }
             Message::ZoomIn => {
                 self.font_size = (self.font_size + 2.0).min(MAX_FONT_SIZE);
@@ -478,32 +547,37 @@ impl GuiApp {
                 self.replace_query = q;
             }
             Message::ToggleCaseSensitive => {
+                self.find_focused = false;
                 self.case_sensitive = !self.case_sensitive;
             }
             Message::FindNext => {
+                self.find_focused = false;
                 if self.editor.find_next(&self.find_query, self.case_sensitive) {
-                    self.ensure_cursor_visible(26, 70);
+                    self.ensure_cursor_visible();
                 } else if !self.find_query.is_empty() {
                     self.status_msg = "No matches found".to_owned();
                 }
             }
             Message::FindPrev => {
+                self.find_focused = false;
                 if self.editor.find_prev(&self.find_query, self.case_sensitive) {
-                    self.ensure_cursor_visible(26, 70);
+                    self.ensure_cursor_visible();
                 } else if !self.find_query.is_empty() {
                     self.status_msg = "No matches found".to_owned();
                 }
             }
             Message::ReplaceCurrent => {
+                self.find_focused = false;
                 if self.editor.replace_current_and_find_next(
                     &self.find_query,
                     &self.replace_query,
                     self.case_sensitive,
                 ) {
-                    self.ensure_cursor_visible(26, 70);
+                    self.ensure_cursor_visible();
                 }
             }
             Message::ReplaceAll => {
+                self.find_focused = false;
                 let count = self
                     .editor
                     .find_all(&self.find_query, self.case_sensitive)
@@ -514,7 +588,7 @@ impl GuiApp {
                     case_sensitive: self.case_sensitive,
                 });
                 self.status_msg = format!("Replaced {count} occurrence(s)");
-                self.ensure_cursor_visible(26, 70);
+                self.ensure_cursor_visible();
             }
             Message::ClickAt { line, col } => {
                 self.find_focused = false;
@@ -539,10 +613,18 @@ impl GuiApp {
                 self.editor.apply(Command::SelectLineAt { line });
             }
             Message::ScrollYDelta(delta) => {
+                let bounds = self.canvas_bounds();
+                let canvas = self.editor_canvas();
+                let total_rows = if self.word_wrap {
+                    canvas.build_visual_rows(bounds).len()
+                } else {
+                    self.editor.len_lines()
+                };
+                let max_y = total_rows.saturating_sub(canvas.visible_rows(bounds));
                 if delta < 0 {
                     self.scroll_y = self.scroll_y.saturating_sub(delta.unsigned_abs());
                 } else {
-                    self.scroll_y = self.scroll_y.saturating_add(delta as usize);
+                    self.scroll_y = self.scroll_y.saturating_add(delta as usize).min(max_y);
                 }
             }
             Message::ScrollXDelta(delta) => {
@@ -876,7 +958,8 @@ impl GuiApp {
                 _ => {}
             },
             Key::Character(_) => {
-                if !cmd_mod && !alt {
+                // Allow normal typing (!cmd_mod && !alt) AND AltGr (cmd_mod && alt on Windows/EU layouts)
+                if (!cmd_mod && !alt) || (cmd_mod && alt) {
                     let insert = text.or_else(|| match modified_key {
                         Key::Character(s) => Some(s.to_string()),
                         _ => None,
@@ -885,6 +968,8 @@ impl GuiApp {
                         && !s.is_empty()
                         && !s.chars().all(|c| c.is_control())
                     {
+                        self.open_menu = None;
+                        self.context_menu = None;
                         self.editor.apply(Command::InsertText(s));
                     }
                 }
@@ -915,6 +1000,8 @@ impl GuiApp {
                 Some(Message::ModifiersChanged(mods))
             }
             Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
+            Event::Window(window::Event::Opened { size, .. })
+            | Event::Window(window::Event::Resized(size)) => Some(Message::WindowResized(size)),
             _ => None,
         });
         let close = window::close_requests().map(|_| Message::ExitApp);
@@ -1769,8 +1856,12 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
             }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
                 if let Some(mode) = state.dragging
-                    && let Some(pos) = cursor.position_in(bounds)
+                    && let Some(abs_pos) = cursor.position()
                 {
+                    let pos = Point::new(
+                        (abs_pos.x - bounds.x).clamp(0.0, bounds.width),
+                        (abs_pos.y - bounds.y).clamp(0.0, bounds.height),
+                    );
                     return match mode {
                         DragMode::VerticalScroll => {
                             let rows = self.build_visual_rows(bounds);
@@ -2252,5 +2343,55 @@ mod tests {
             )
             .unwrap();
         assert_eq!(hit, (0, 1));
+    }
+
+    #[test]
+    fn gui_altgr_menu_escape_and_scroll_clamp_regressions() {
+        let mut app = test_gui("hello");
+
+        // AltGr (Ctrl+Alt) inserts '@' cleanly
+        let _ = app.update(key_msg(
+            Key::Character("@".into()),
+            Physical::Code(Code::KeyQ),
+            Modifiers::CTRL | Modifiers::ALT,
+            Some("@"),
+            false,
+        ));
+        assert_eq!(app.editor.text(), "@hello");
+
+        // Alt+F opens File menu, pressing Alt+F again toggles it closed
+        let _ = app.update(key_msg(
+            Key::Character("f".into()),
+            Physical::Code(Code::KeyF),
+            Modifiers::ALT,
+            None,
+            false,
+        ));
+        assert_eq!(app.open_menu, Some(MenuKind::File));
+        let _ = app.update(key_msg(
+            Key::Character("f".into()),
+            Physical::Code(Code::KeyF),
+            Modifiers::ALT,
+            None,
+            false,
+        ));
+        assert_eq!(app.open_menu, None);
+
+        // Esc with menu open closes ONLY the menu (keeps Find bar open)
+        app.find_open = true;
+        app.open_menu = Some(MenuKind::Edit);
+        let _ = app.update(key_msg(
+            Key::Named(Named::Escape),
+            Physical::Code(Code::Escape),
+            Modifiers::empty(),
+            None,
+            false,
+        ));
+        assert_eq!(app.open_menu, None);
+        assert!(app.find_open);
+
+        // Scrolling down past EOF clamps to 0 on a 1-line document
+        let _ = app.update(Message::ScrollYDelta(50));
+        assert_eq!(app.scroll_y, 0);
     }
 }
