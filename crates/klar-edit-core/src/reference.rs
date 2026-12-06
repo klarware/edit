@@ -142,6 +142,22 @@ impl ReferenceEditor {
                     self.delete_range(self.selection.head, end);
                 }
             }
+            Command::DeleteWordBackward => {
+                if !self.selection.is_empty() {
+                    self.delete_range(self.selection.start(), self.selection.end());
+                } else if self.selection.head > 0 {
+                    let start = self.word_left(self.selection.head);
+                    self.delete_range(start, self.selection.head);
+                }
+            }
+            Command::DeleteWordForward => {
+                if !self.selection.is_empty() {
+                    self.delete_range(self.selection.start(), self.selection.end());
+                } else if self.selection.head < self.chars.len() {
+                    let end = self.word_right(self.selection.head);
+                    self.delete_range(self.selection.head, end);
+                }
+            }
             Command::DeleteLine => {
                 let spans = self.line_spans();
                 let (line, _) = self.cursor_line_col();
@@ -155,6 +171,42 @@ impl ReferenceEditor {
                 extend_selection,
             } => {
                 self.apply_motion(motion, extend_selection);
+            }
+            Command::SelectWordAt { line, col } => {
+                self.preferred_col = None;
+                let spans = self.line_spans();
+                let target_line = line.min(spans.len() - 1);
+                let (line_start, line_end, _) = spans[target_line];
+                let line_len = line_end - line_start;
+                if line_len == 0 {
+                    self.selection = Selection::caret(line_start);
+                    return;
+                }
+                let clamped_col = col.min(line_len - 1);
+                let pos = line_start + clamped_col;
+                let cls = char_class(self.chars[pos]);
+                let mut start = pos;
+                while start > line_start && char_class(self.chars[start - 1]) == cls {
+                    start -= 1;
+                }
+                let mut end = pos + 1;
+                while end < line_end && char_class(self.chars[end]) == cls {
+                    end += 1;
+                }
+                self.selection = Selection {
+                    anchor: start,
+                    head: end,
+                };
+            }
+            Command::SelectLineAt { line } => {
+                self.preferred_col = None;
+                let spans = self.line_spans();
+                let target_line = line.min(spans.len() - 1);
+                let (start, end, _) = spans[target_line];
+                self.selection = Selection {
+                    anchor: start,
+                    head: end,
+                };
             }
             Command::SelectAll => {
                 self.preferred_col = None;

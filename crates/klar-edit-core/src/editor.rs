@@ -461,6 +461,22 @@ impl Editor {
                     self.delete_range(self.selection.head..end);
                 }
             }
+            Command::DeleteWordBackward => {
+                if !self.selection.is_empty() {
+                    self.delete_range(self.selection.range());
+                } else if self.selection.head > 0 {
+                    let start = self.word_left(self.selection.head);
+                    self.delete_range(start..self.selection.head);
+                }
+            }
+            Command::DeleteWordForward => {
+                if !self.selection.is_empty() {
+                    self.delete_range(self.selection.range());
+                } else if self.selection.head < self.rope.len_chars() {
+                    let end = self.word_right(self.selection.head);
+                    self.delete_range(self.selection.head..end);
+                }
+            }
             Command::DeleteLine => {
                 let (line, _) = self.cursor_line_col();
                 let start = self.rope.line_to_char(line);
@@ -478,6 +494,42 @@ impl Editor {
                 extend_selection,
             } => {
                 self.apply_motion(motion, extend_selection);
+            }
+            Command::SelectWordAt { line, col } => {
+                self.preferred_col = None;
+                let target_line = line.min(self.rope.len_lines().saturating_sub(1));
+                let line_start = self.rope.line_to_char(target_line);
+                let line_len = self.line_display_len(target_line);
+                if line_len == 0 {
+                    self.selection = Selection::caret(line_start);
+                    return;
+                }
+                let clamped_col = col.min(line_len.saturating_sub(1));
+                let pos = line_start + clamped_col;
+                let cls = char_class(self.rope.char(pos));
+                let mut start = pos;
+                while start > line_start && char_class(self.rope.char(start - 1)) == cls {
+                    start -= 1;
+                }
+                let line_end = line_start + line_len;
+                let mut end = pos + 1;
+                while end < line_end && char_class(self.rope.char(end)) == cls {
+                    end += 1;
+                }
+                self.selection = Selection {
+                    anchor: start,
+                    head: end,
+                };
+            }
+            Command::SelectLineAt { line } => {
+                self.preferred_col = None;
+                let target_line = line.min(self.rope.len_lines().saturating_sub(1));
+                let start = self.rope.line_to_char(target_line);
+                let end = start + self.line_display_len(target_line);
+                self.selection = Selection {
+                    anchor: start,
+                    head: end,
+                };
             }
             Command::SelectAll => {
                 self.preferred_col = None;

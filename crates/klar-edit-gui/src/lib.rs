@@ -1,3 +1,6 @@
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
 use iced::event::{self, Event};
 use iced::keyboard::{self, Key, Modifiers, key::Code, key::Named, key::Physical};
 use iced::mouse;
@@ -15,10 +18,12 @@ use klar_edit_core::{Command, Editor, Motion};
 const BASE_FONT_SIZE: f32 = 14.0;
 const MIN_FONT_SIZE: f32 = 10.0;
 const MAX_FONT_SIZE: f32 = 32.0;
+const TAB_WIDTH: usize = 4;
 const GUTTER_PADDING: f32 = 10.0;
 const TEXT_PADDING_TOP: f32 = 6.0;
 const SCROLLBAR_SIZE: f32 = 12.0;
 const MIN_THUMB_LEN: f32 = 28.0;
+const MULTI_CLICK_MS: u64 = 400;
 
 // Theme palette
 const BG_EDITOR: Color = Color::from_rgb(0.118, 0.122, 0.133); // #1E1F22
@@ -39,11 +44,12 @@ enum MenuKind {
     View,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum PendingAction {
     Exit,
     NewFile,
-    OpenFile,
+    OpenDialog,
+    OpenPath(PathBuf),
 }
 
 #[derive(Debug, Clone)]
@@ -56,12 +62,20 @@ enum Message {
         text: Option<String>,
         captured: bool,
     },
+    ModifiersChanged(Modifiers),
+    FileDropped(PathBuf),
     ToggleMenu(MenuKind),
     HoverMenu(MenuKind),
     CloseMenu,
+    OpenContextMenu(Point),
+    CloseContextMenu,
     ConfirmSave,
     ConfirmDiscard,
     ConfirmCancel,
+    OpenGoto,
+    GotoInputChanged(String),
+    SubmitGoto,
+    CloseGoto,
     NewFile,
     OpenFile,
     SaveFile,
@@ -70,6 +84,7 @@ enum Message {
     Copy,
     Cut,
     Paste,
+    DeleteSelection,
     SelectAll,
     Undo,
     Redo,
@@ -92,6 +107,17 @@ enum Message {
         line: usize,
         col: usize,
     },
+    DragTo {
+        line: usize,
+        col: usize,
+    },
+    DoubleClickAt {
+        line: usize,
+        col: usize,
+    },
+    TripleClickAt {
+        line: usize,
+    },
     ScrollYDelta(isize),
     ScrollXDelta(isize),
     SetScrollY(usize),
@@ -104,8 +130,14 @@ struct GuiApp {
     scroll_x: usize,
     word_wrap: bool,
     font_size: f32,
+    char_width: f32,
+    modifiers: Modifiers,
     open_menu: Option<MenuKind>,
+    context_menu: Option<Point>,
     pending_action: Option<PendingAction>,
+    goto_open: bool,
+    goto_input: String,
+    goto_input_id: text_input::Id,
     status_msg: String,
     find_open: bool,
     replace_open: bool,
@@ -124,8 +156,14 @@ impl GuiApp {
             scroll_x: 0,
             word_wrap: false,
             font_size: BASE_FONT_SIZE,
+            char_width: measure_monospace_char_width(BASE_FONT_SIZE),
+            modifiers: Modifiers::empty(),
             open_menu: None,
+            context_menu: None,
             pending_action: None,
+            goto_open: false,
+            goto_input: String::new(),
+            goto_input_id: text_input::Id::unique(),
             status_msg: String::new(),
             find_open: false,
             replace_open: false,
@@ -142,7 +180,7 @@ impl GuiApp {
     }
 
     fn char_width(&self) -> f32 {
-        self.font_size * 0.60
+        self.char_width
     }
 
     fn title(&self) -> String {
@@ -166,24 +204,46 @@ impl GuiApp {
 
         if self.word_wrap {
             self.scroll_x = 0;
-        } else if col < self.scroll_x {
-            self.scroll_x = col;
-        } else if col >= self.scroll_x + estimated_cols {
-            self.scroll_x = col + 1 - estimated_cols;
+        } else {
+            let line_text = self.editor.line_display(line).unwrap_or_default();
+            let chars: Vec<char> = line_text.chars().collect();
+            let vcol = char_col_to_visual_col(&chars, col);
+            if vcol < self.scroll_x {
+                self.scroll_x = vcol;
+            } else if vcol >= self.scroll_x + estimated_cols {
+                self.scroll_x = vcol + 1 - estimated_cols;
+            }
         }
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
         match &message {
-            Message::ToggleMenu(_) | Message::HoverMenu(_) | Message::CloseMenu => {}
+            Message::ToggleMenu(_)
+            | Message::HoverMenu(_)
+            | Message::CloseMenu
+            | Message::OpenContextMenu(_)
+            | Message::CloseContextMenu
+            | Message::ModifiersChanged(_) => {}
             _ => {
                 self.open_menu = None;
+                self.context_menu = None;
                 self.status_msg.clear();
             }
         }
 
         match message {
+            Message::ModifiersChanged(mods) => {
+                self.modifiers = mods;
+            }
+            Message::FileDropped(path) => {
+                if self.editor.is_dirty() {
+                    self.pending_action = Some(PendingAction::OpenPath(path));
+                } else {
+                    return self.execute_pending_action(PendingAction::OpenPath(path));
+                }
+            }
             Message::ToggleMenu(kind) => {
+                self.context_menu = None;
                 self.open_menu = if self.open_menu == Some(kind) {
                     None
                 } else {
@@ -198,8 +258,16 @@ impl GuiApp {
             Message::CloseMenu => {
                 self.open_menu = None;
             }
+            Message::OpenContextMenu(pos) => {
+                self.open_menu = None;
+                self.find_focused = false;
+                self.context_menu = Some(pos);
+            }
+            Message::CloseContextMenu => {
+                self.context_menu = None;
+            }
             Message::ConfirmSave => {
-                let Some(action) = self.pending_action else {
+                let Some(action) = self.pending_action.clone() else {
                     return Task::none();
                 };
                 if self.try_save_document() {
@@ -215,6 +283,33 @@ impl GuiApp {
             Message::ConfirmCancel => {
                 self.pending_action = None;
             }
+            Message::OpenGoto => {
+                let (cur_line, _) = self.editor.cursor_line_col();
+                self.goto_open = true;
+                self.goto_input = (cur_line + 1).to_string();
+                return text_input::focus(self.goto_input_id.clone());
+            }
+            Message::GotoInputChanged(val) => {
+                self.goto_input = val.chars().filter(|c| c.is_ascii_digit()).collect();
+            }
+            Message::SubmitGoto => {
+                if let Ok(line_num) = self.goto_input.trim().parse::<usize>() {
+                    let target = line_num.saturating_sub(1);
+                    self.editor.apply(Command::Move {
+                        motion: Motion::LineCol {
+                            line: target,
+                            col: 0,
+                        },
+                        extend_selection: false,
+                    });
+                    self.ensure_cursor_visible(26, 70);
+                }
+                self.goto_open = false;
+                self.find_focused = false;
+            }
+            Message::CloseGoto => {
+                self.goto_open = false;
+            }
             Message::KeyEvent {
                 key,
                 modified_key,
@@ -223,6 +318,7 @@ impl GuiApp {
                 text,
                 captured,
             } => {
+                self.modifiers = modifiers;
                 if let Some(task) =
                     self.handle_key(key, modified_key, physical_key, modifiers, text, captured)
                 {
@@ -241,9 +337,9 @@ impl GuiApp {
             }
             Message::OpenFile => {
                 if self.editor.is_dirty() {
-                    self.pending_action = Some(PendingAction::OpenFile);
+                    self.pending_action = Some(PendingAction::OpenDialog);
                 } else {
-                    return self.execute_pending_action(PendingAction::OpenFile);
+                    return self.execute_pending_action(PendingAction::OpenDialog);
                 }
             }
             Message::SaveFile => {
@@ -283,6 +379,9 @@ impl GuiApp {
                     self.ensure_cursor_visible(26, 70);
                 }
             }
+            Message::DeleteSelection => {
+                self.editor.apply(Command::DeleteForward);
+            }
             Message::SelectAll => {
                 self.editor.apply(Command::SelectAll);
             }
@@ -302,12 +401,15 @@ impl GuiApp {
             }
             Message::ZoomIn => {
                 self.font_size = (self.font_size + 2.0).min(MAX_FONT_SIZE);
+                self.char_width = measure_monospace_char_width(self.font_size);
             }
             Message::ZoomOut => {
                 self.font_size = (self.font_size - 2.0).max(MIN_FONT_SIZE);
+                self.char_width = measure_monospace_char_width(self.font_size);
             }
             Message::ZoomReset => {
                 self.font_size = BASE_FONT_SIZE;
+                self.char_width = measure_monospace_char_width(self.font_size);
             }
             Message::OpenFind { show_replace } => {
                 self.find_open = true;
@@ -380,6 +482,21 @@ impl GuiApp {
                     extend_selection: false,
                 });
             }
+            Message::DragTo { line, col } => {
+                self.find_focused = false;
+                self.editor.apply(Command::Move {
+                    motion: Motion::LineCol { line, col },
+                    extend_selection: true,
+                });
+            }
+            Message::DoubleClickAt { line, col } => {
+                self.find_focused = false;
+                self.editor.apply(Command::SelectWordAt { line, col });
+            }
+            Message::TripleClickAt { line } => {
+                self.find_focused = false;
+                self.editor.apply(Command::SelectLineAt { line });
+            }
             Message::ScrollYDelta(delta) => {
                 if delta < 0 {
                     self.scroll_y = self.scroll_y.saturating_sub(delta.unsigned_abs());
@@ -389,7 +506,7 @@ impl GuiApp {
             }
             Message::ScrollXDelta(delta) => {
                 if !self.word_wrap {
-                    let max_x = self.editor.max_line_display_len();
+                    let max_x = self.max_visual_line_len();
                     if delta < 0 {
                         self.scroll_x = self.scroll_x.saturating_sub(delta.unsigned_abs());
                     } else {
@@ -402,11 +519,22 @@ impl GuiApp {
             }
             Message::SetScrollX(x) => {
                 if !self.word_wrap {
-                    self.scroll_x = x.min(self.editor.max_line_display_len());
+                    self.scroll_x = x.min(self.max_visual_line_len());
                 }
             }
         }
         Task::none()
+    }
+
+    fn max_visual_line_len(&self) -> usize {
+        (0..self.editor.len_lines())
+            .map(|i| {
+                let s = self.editor.line_display(i).unwrap_or_default();
+                let chars: Vec<char> = s.chars().collect();
+                char_col_to_visual_col(&chars, chars.len())
+            })
+            .max()
+            .unwrap_or(0)
     }
 
     fn try_save_document(&mut self) -> bool {
@@ -453,22 +581,30 @@ impl GuiApp {
                 self.status_msg = "New document".to_owned();
                 Task::none()
             }
-            PendingAction::OpenFile => {
+            PendingAction::OpenDialog => {
                 if let Some(path) = rfd::FileDialog::new().pick_file() {
-                    match Editor::open(&path) {
-                        Ok(ed) => {
-                            self.editor = ed;
-                            self.scroll_y = 0;
-                            self.scroll_x = 0;
-                            self.find_focused = false;
-                            self.status_msg = format!("Opened {}", path.display());
-                        }
-                        Err(e) => {
-                            self.status_msg = format!("Cannot open file: {e}");
-                        }
-                    }
+                    self.open_path(path);
                 }
                 Task::none()
+            }
+            PendingAction::OpenPath(path) => {
+                self.open_path(path);
+                Task::none()
+            }
+        }
+    }
+
+    fn open_path(&mut self, path: PathBuf) {
+        match Editor::open(&path) {
+            Ok(ed) => {
+                self.editor = ed;
+                self.scroll_y = 0;
+                self.scroll_x = 0;
+                self.find_focused = false;
+                self.status_msg = format!("Opened {}", path.display());
+            }
+            Err(e) => {
+                self.status_msg = format!("Cannot open file: {e}");
             }
         }
     }
@@ -490,12 +626,20 @@ impl GuiApp {
                 _ => return None,
             }
         }
+
+        // When Go To Line modal is open, only Esc cancels (Enter handled by text_input on_submit)
+        if self.goto_open {
+            if let Key::Named(Named::Escape) = key {
+                return Some(self.update(Message::CloseGoto));
+            }
+            return None;
+        }
+
         let cmd_mod = modifiers.command();
         let shift = modifiers.shift();
         let alt = modifiers.alt();
 
         // Match a shortcut character strictly by the active keyboard layout's logical key
-        // (never physical QWERTY scancodes, so Dvorak / Programmer Dvorak / Colemak work properly).
         let logical_char = |k: &Key| -> Option<char> {
             let Key::Character(s) = k else {
                 return None;
@@ -505,7 +649,6 @@ impl GuiApp {
             if chars.next().is_some() {
                 return None;
             }
-            // Some X11/WSLg setups report Ctrl+<letter> as ASCII control codes 0x01..=0x1A
             if ('\x01'..='\x1a').contains(&ch) {
                 Some(((ch as u8) - 1 + b'a') as char)
             } else {
@@ -544,6 +687,9 @@ impl GuiApp {
             if is_char('h') {
                 return Some(self.update(Message::OpenFind { show_replace: true }));
             }
+            if is_char('g') {
+                return Some(self.update(Message::OpenGoto));
+            }
             if is_char('n') {
                 return Some(self.update(Message::NewFile));
             }
@@ -575,8 +721,12 @@ impl GuiApp {
             }
         }
 
-        // Global Escape & F3 (even when Find/Replace inputs are focused)
+        // Global Escape & F3
         if let Key::Named(Named::Escape) = key {
+            if self.context_menu.is_some() {
+                self.context_menu = None;
+                return None;
+            }
             if self.open_menu.is_some() {
                 self.open_menu = None;
                 return None;
@@ -635,8 +785,20 @@ impl GuiApp {
         match key {
             Key::Named(named) => match named {
                 Named::Enter => self.editor.apply(Command::InsertNewline),
-                Named::Backspace => self.editor.apply(Command::DeleteBackward),
-                Named::Delete => self.editor.apply(Command::DeleteForward),
+                Named::Backspace => {
+                    if cmd_mod {
+                        self.editor.apply(Command::DeleteWordBackward);
+                    } else {
+                        self.editor.apply(Command::DeleteBackward);
+                    }
+                }
+                Named::Delete => {
+                    if cmd_mod {
+                        self.editor.apply(Command::DeleteWordForward);
+                    } else {
+                        self.editor.apply(Command::DeleteForward);
+                    }
+                }
                 Named::Tab => self.editor.apply(Command::InsertChar('\t')),
                 Named::Space => self.editor.apply(Command::InsertChar(' ')),
                 Named::ArrowLeft => self.editor.apply(Command::Move {
@@ -709,7 +871,7 @@ impl GuiApp {
     }
 
     fn subscription(&self) -> Subscription<Message> {
-        let keys = event::listen_with(|evt, status, _id| match evt {
+        let events = event::listen_with(|evt, status, _id| match evt {
             Event::Keyboard(keyboard::Event::KeyPressed {
                 key,
                 modified_key,
@@ -725,10 +887,14 @@ impl GuiApp {
                 text: text.map(|s| s.to_string()),
                 captured: status == event::Status::Captured,
             }),
+            Event::Keyboard(keyboard::Event::ModifiersChanged(mods)) => {
+                Some(Message::ModifiersChanged(mods))
+            }
+            Event::Window(window::Event::FileDropped(path)) => Some(Message::FileDropped(path)),
             _ => None,
         });
         let close = window::close_requests().map(|_| Message::ExitApp);
-        Subscription::batch([keys, close])
+        Subscription::batch([events, close])
     }
 
     fn menu_bar_button(&self, label: &'static str, kind: MenuKind) -> Element<'_, Message> {
@@ -792,6 +958,7 @@ impl GuiApp {
                         "Ctrl+H",
                         Message::OpenFind { show_replace: true },
                     ),
+                    menu_item("Go To...", "Ctrl+G", Message::OpenGoto),
                 ],
             ),
             MenuKind::View => (
@@ -827,7 +994,6 @@ impl GuiApp {
                 ..container::Style::default()
             });
 
-        // Transparent backdrop closes menu on click outside; panel sits on top-left at menu offset
         let backdrop = mouse_area(
             container(horizontal_space())
                 .width(Length::Fill)
@@ -835,7 +1001,7 @@ impl GuiApp {
         )
         .on_press(Message::CloseMenu);
 
-        let positioned_panel = container(panel)
+        let positioned_panel = container(opaque(panel))
             .padding(Padding {
                 top: 0.0,
                 right: 0.0,
@@ -846,6 +1012,52 @@ impl GuiApp {
             .height(Length::Fill);
 
         stack![backdrop, positioned_panel].into()
+    }
+
+    fn context_menu_overlay(&self, pos: Point) -> Element<'_, Message> {
+        let items = vec![
+            menu_item("Undo", "Ctrl+Z", Message::Undo),
+            menu_item("Redo", "Ctrl+Y", Message::Redo),
+            menu_divider(),
+            menu_item("Cut", "Ctrl+X", Message::Cut),
+            menu_item("Copy", "Ctrl+C", Message::Copy),
+            menu_item("Paste", "Ctrl+V", Message::Paste),
+            menu_item("Delete", "Del", Message::DeleteSelection),
+            menu_divider(),
+            menu_item("Select All", "Ctrl+A", Message::SelectAll),
+        ];
+
+        let panel = container(column(items).spacing(1))
+            .width(Length::Fixed(195.0))
+            .padding(Padding::from([4, 4]))
+            .style(|_theme| container::Style {
+                background: Some(Background::Color(BG_MENU)),
+                border: Border {
+                    color: BORDER_MENU,
+                    width: 1.0,
+                    radius: 3.0.into(),
+                },
+                ..container::Style::default()
+            });
+
+        let backdrop = mouse_area(
+            container(horizontal_space())
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .on_press(Message::CloseContextMenu);
+
+        let positioned = container(opaque(panel))
+            .padding(Padding {
+                top: pos.y.max(0.0),
+                right: 0.0,
+                bottom: 0.0,
+                left: pos.x.max(0.0),
+            })
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        stack![backdrop, positioned].into()
     }
 
     fn view(&self) -> Element<'_, Message> {
@@ -946,6 +1158,7 @@ impl GuiApp {
             scroll_y: self.scroll_y,
             scroll_x: self.scroll_x,
             word_wrap: self.word_wrap,
+            shift_held: self.modifiers.shift(),
             font_size: self.font_size,
             line_height: self.line_height(),
             char_width: self.char_width(),
@@ -962,6 +1175,8 @@ impl GuiApp {
 
         let editor_area: Element<'_, Message> = if let Some(kind) = self.open_menu {
             stack![body_col, self.menu_dropdown(kind)].into()
+        } else if let Some(pos) = self.context_menu {
+            stack![body_col, self.context_menu_overlay(pos)].into()
         } else {
             body_col.into()
         };
@@ -1012,6 +1227,8 @@ impl GuiApp {
 
         if self.pending_action.is_some() {
             stack![base, self.unsaved_changes_modal()].into()
+        } else if self.goto_open {
+            stack![base, self.goto_line_modal()].into()
         } else {
             base.into()
         }
@@ -1069,6 +1286,118 @@ impl GuiApp {
 
         opaque(stack![backdrop, center(opaque(dialog))])
     }
+
+    fn goto_line_modal(&self) -> Element<'_, Message> {
+        let max_lines = self.editor.len_lines().max(1);
+        let dialog = container(
+            column![
+                text("Go To Line").size(15).color(FG_TEXT),
+                text(format!("Line number (1–{max_lines}):"))
+                    .size(12)
+                    .color(FG_MUTED),
+                text_input("Line number", &self.goto_input)
+                    .id(self.goto_input_id.clone())
+                    .on_input(Message::GotoInputChanged)
+                    .on_submit(Message::SubmitGoto)
+                    .padding([5, 8])
+                    .size(13),
+                row![
+                    horizontal_space(),
+                    flat_button("Go To", true, Message::SubmitGoto),
+                    flat_button("Cancel", false, Message::CloseGoto),
+                ]
+                .spacing(6),
+            ]
+            .spacing(10)
+            .padding(18),
+        )
+        .width(Length::Fixed(300.0))
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(BG_MENU)),
+            border: Border {
+                color: BORDER_MENU,
+                width: 1.0,
+                radius: 4.0.into(),
+            },
+            ..container::Style::default()
+        });
+
+        let backdrop = mouse_area(
+            container(horizontal_space())
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .style(|_theme| container::Style {
+                    background: Some(Background::Color(Color {
+                        a: 0.55,
+                        ..Color::BLACK
+                    })),
+                    ..container::Style::default()
+                }),
+        )
+        .on_press(Message::CloseGoto);
+
+        opaque(stack![backdrop, center(opaque(dialog))])
+    }
+}
+
+fn measure_monospace_char_width(font_size: f32) -> f32 {
+    use iced::advanced::text::{self, Paragraph as _};
+    type P = <Renderer as iced::advanced::text::Renderer>::Paragraph;
+    let sample = "MMMMMMMMMMMMMMMMMMMM";
+    let p = P::with_text(text::Text {
+        content: sample,
+        bounds: Size::INFINITY,
+        size: font_size.into(),
+        line_height: text::LineHeight::Relative(1.2),
+        font: Font::MONOSPACE,
+        horizontal_alignment: iced::alignment::Horizontal::Left,
+        vertical_alignment: iced::alignment::Vertical::Top,
+        shaping: text::Shaping::Basic,
+        wrapping: text::Wrapping::None,
+    });
+    let w = p.min_width() / 20.0;
+    if w > 1.0 { w } else { font_size * 0.60 }
+}
+
+fn expand_tabs(chars: &[char]) -> Vec<char> {
+    let mut out = Vec::with_capacity(chars.len());
+    for &ch in chars {
+        if ch == '\t' {
+            let spaces = TAB_WIDTH - (out.len() % TAB_WIDTH);
+            out.extend(std::iter::repeat_n(' ', spaces));
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn char_col_to_visual_col(chars: &[char], char_col: usize) -> usize {
+    let mut vcol = 0;
+    for &ch in chars.iter().take(char_col) {
+        if ch == '\t' {
+            vcol += TAB_WIDTH - (vcol % TAB_WIDTH);
+        } else {
+            vcol += 1;
+        }
+    }
+    vcol
+}
+
+fn visual_col_to_char_col(chars: &[char], target_vcol: usize) -> usize {
+    let mut vcol = 0;
+    for (i, &ch) in chars.iter().enumerate() {
+        let width = if ch == '\t' {
+            TAB_WIDTH - (vcol % TAB_WIDTH)
+        } else {
+            1
+        };
+        if target_vcol < vcol + width.div_ceil(2) {
+            return i;
+        }
+        vcol += width;
+    }
+    chars.len()
 }
 
 fn menu_item<'a>(label: &'a str, shortcut: &'a str, msg: Message) -> Element<'a, Message> {
@@ -1135,20 +1464,22 @@ fn flat_button<'a>(label: &'a str, toggled: bool, msg: Message) -> Element<'a, M
 #[derive(Debug, Clone, Copy)]
 struct VisualRow {
     line_idx: usize,
-    start_col: usize,
-    end_col: usize,
+    start_vcol: usize,
+    end_vcol: usize,
     is_first_segment: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DragAxis {
-    Vertical,
-    Horizontal,
+enum DragMode {
+    VerticalScroll,
+    HorizontalScroll,
+    TextSelection,
 }
 
 #[derive(Default)]
 struct CanvasState {
-    dragging: Option<DragAxis>,
+    dragging: Option<DragMode>,
+    last_click: Option<(Instant, Point, u8)>,
 }
 
 struct EditorCanvas<'a> {
@@ -1156,6 +1487,7 @@ struct EditorCanvas<'a> {
     scroll_y: usize,
     scroll_x: usize,
     word_wrap: bool,
+    shift_held: bool,
     font_size: f32,
     line_height: f32,
     char_width: f32,
@@ -1189,37 +1521,50 @@ impl<'a> EditorCanvas<'a> {
             .max(1.0) as usize
     }
 
+    fn max_visual_cols(&self) -> usize {
+        (0..self.editor.len_lines())
+            .map(|i| {
+                let s = self.editor.line_display(i).unwrap_or_default();
+                let chars: Vec<char> = s.chars().collect();
+                char_col_to_visual_col(&chars, chars.len())
+            })
+            .max()
+            .unwrap_or(0)
+    }
+
     fn build_visual_rows(&self, bounds: Rectangle) -> Vec<VisualRow> {
         let mut rows = Vec::with_capacity(self.editor.len_lines());
         let max_cols = self.cols_per_row(bounds);
 
         for line_idx in 0..self.editor.len_lines() {
             let content = self.editor.line_display(line_idx).unwrap_or_default();
-            let chars: Vec<char> = content.chars().collect();
-            if !self.word_wrap || chars.len() <= max_cols {
+            let raw_chars: Vec<char> = content.chars().collect();
+            let expanded = expand_tabs(&raw_chars);
+            if !self.word_wrap || expanded.len() <= max_cols {
                 rows.push(VisualRow {
                     line_idx,
-                    start_col: 0,
-                    end_col: chars.len(),
+                    start_vcol: 0,
+                    end_vcol: expanded.len(),
                     is_first_segment: true,
                 });
             } else {
                 let mut start = 0;
                 let mut first = true;
-                while start < chars.len() {
-                    let limit = (start + max_cols).min(chars.len());
+                while start < expanded.len() {
+                    let limit = (start + max_cols).min(expanded.len());
                     let mut end = limit;
-                    if limit < chars.len()
-                        && let Some(rel) =
-                            chars[start..limit].iter().rposition(|c| c.is_whitespace())
+                    if limit < expanded.len()
+                        && let Some(rel) = expanded[start..limit]
+                            .iter()
+                            .rposition(|c| c.is_whitespace())
                         && rel > 0
                     {
                         end = start + rel + 1;
                     }
                     rows.push(VisualRow {
                         line_idx,
-                        start_col: start,
-                        end_col: end,
+                        start_vcol: start,
+                        end_vcol: end,
                         is_first_segment: first,
                     });
                     start = end;
@@ -1228,6 +1573,29 @@ impl<'a> EditorCanvas<'a> {
             }
         }
         rows
+    }
+
+    fn pos_to_line_col(&self, pos: Point, bounds: Rectangle) -> Option<(usize, usize)> {
+        let rows = self.build_visual_rows(bounds);
+        let vis_rows = self.visible_rows(bounds);
+        let max_scroll = rows.len().saturating_sub(vis_rows);
+        let eff_scroll_y = self.scroll_y.min(max_scroll);
+        let rel_row = ((pos.y - TEXT_PADDING_TOP).max(0.0) / self.line_height) as usize;
+        let vrow_idx = (eff_scroll_y + rel_row).min(rows.len().saturating_sub(1));
+        let vrow = rows.get(vrow_idx)?;
+
+        let text_x = (pos.x - self.gutter_width() - 8.0).max(0.0);
+        let col_in_view = (text_x / self.char_width).round() as usize;
+        let target_vcol = if self.word_wrap {
+            (vrow.start_vcol + col_in_view).min(vrow.end_vcol)
+        } else {
+            self.scroll_x + col_in_view
+        };
+
+        let content = self.editor.line_display(vrow.line_idx).unwrap_or_default();
+        let raw_chars: Vec<char> = content.chars().collect();
+        let char_col = visual_col_to_char_col(&raw_chars, target_vcol);
+        Some((vrow.line_idx, char_col))
     }
 
     fn vbar_rect(&self, bounds: Rectangle) -> Rectangle {
@@ -1261,7 +1629,7 @@ impl<'a> EditorCanvas<'a> {
     }
 
     fn scroll_x_from_pointer(&self, x: f32, bounds: Rectangle) -> usize {
-        let max_cols = self.editor.max_line_display_len();
+        let max_cols = self.max_visual_cols();
         let vis = self.cols_per_row(bounds);
         let max_scroll = max_cols.saturating_sub(vis);
         if max_scroll == 0 {
@@ -1284,11 +1652,19 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
         cursor: mouse::Cursor,
     ) -> (canvas::event::Status, Option<Message>) {
         match event {
+            canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)) => {
+                if let Some(pos) = cursor.position_in(bounds) {
+                    return (
+                        canvas::event::Status::Captured,
+                        Some(Message::OpenContextMenu(pos)),
+                    );
+                }
+            }
             canvas::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)) => {
                 if let Some(pos) = cursor.position_in(bounds) {
                     let vbar = self.vbar_rect(bounds);
                     if pos.x >= vbar.x && pos.y <= vbar.height {
-                        state.dragging = Some(DragAxis::Vertical);
+                        state.dragging = Some(DragMode::VerticalScroll);
                         let rows = self.build_visual_rows(bounds);
                         let y = self.scroll_y_from_pointer(pos.y, bounds, rows.len());
                         return (
@@ -1300,7 +1676,7 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
                     if !self.word_wrap {
                         let hbar = self.hbar_rect(bounds);
                         if pos.y >= hbar.y && pos.x >= hbar.x && pos.x <= hbar.x + hbar.width {
-                            state.dragging = Some(DragAxis::Horizontal);
+                            state.dragging = Some(DragMode::HorizontalScroll);
                             let x = self.scroll_x_from_pointer(pos.x, bounds);
                             return (
                                 canvas::event::Status::Captured,
@@ -1309,35 +1685,55 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
                         }
                     }
 
-                    let rows = self.build_visual_rows(bounds);
-                    let max_scroll = rows.len().saturating_sub(1);
-                    let eff_scroll_y = self.scroll_y.min(max_scroll);
-                    let rel_row = ((pos.y - TEXT_PADDING_TOP).max(0.0) / self.line_height) as usize;
-                    let vrow_idx = (eff_scroll_y + rel_row).min(rows.len().saturating_sub(1));
-                    if let Some(vrow) = rows.get(vrow_idx) {
-                        let text_x = (pos.x - self.gutter_width() - 8.0).max(0.0);
-                        let col_in_view = (text_x / self.char_width).round() as usize;
-                        let col = if self.word_wrap {
-                            (vrow.start_col + col_in_view).min(vrow.end_col)
+                    if let Some((line, col)) = self.pos_to_line_col(pos, bounds) {
+                        if self.shift_held {
+                            state.dragging = Some(DragMode::TextSelection);
+                            return (
+                                canvas::event::Status::Captured,
+                                Some(Message::DragTo { line, col }),
+                            );
+                        }
+
+                        let now = Instant::now();
+                        let click_count = if let Some((prev_time, prev_pos, prev_count)) =
+                            state.last_click
+                            && now.duration_since(prev_time)
+                                <= Duration::from_millis(MULTI_CLICK_MS)
+                            && (pos.x - prev_pos.x).abs() <= 6.0
+                            && (pos.y - prev_pos.y).abs() <= 6.0
+                        {
+                            (prev_count % 3) + 1
                         } else {
-                            self.scroll_x + col_in_view
+                            1
                         };
-                        return (
-                            canvas::event::Status::Captured,
-                            Some(Message::ClickAt {
-                                line: vrow.line_idx,
-                                col,
-                            }),
-                        );
+                        state.last_click = Some((now, pos, click_count));
+
+                        return match click_count {
+                            2 => (
+                                canvas::event::Status::Captured,
+                                Some(Message::DoubleClickAt { line, col }),
+                            ),
+                            3 => (
+                                canvas::event::Status::Captured,
+                                Some(Message::TripleClickAt { line }),
+                            ),
+                            _ => {
+                                state.dragging = Some(DragMode::TextSelection);
+                                (
+                                    canvas::event::Status::Captured,
+                                    Some(Message::ClickAt { line, col }),
+                                )
+                            }
+                        };
                     }
                 }
             }
             canvas::Event::Mouse(mouse::Event::CursorMoved { .. }) => {
-                if let Some(axis) = state.dragging
+                if let Some(mode) = state.dragging
                     && let Some(pos) = cursor.position_in(bounds)
                 {
-                    return match axis {
-                        DragAxis::Vertical => {
+                    return match mode {
+                        DragMode::VerticalScroll => {
                             let rows = self.build_visual_rows(bounds);
                             let y = self.scroll_y_from_pointer(pos.y, bounds, rows.len());
                             (
@@ -1345,12 +1741,22 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
                                 Some(Message::SetScrollY(y)),
                             )
                         }
-                        DragAxis::Horizontal => {
+                        DragMode::HorizontalScroll => {
                             let x = self.scroll_x_from_pointer(pos.x, bounds);
                             (
                                 canvas::event::Status::Captured,
                                 Some(Message::SetScrollX(x)),
                             )
+                        }
+                        DragMode::TextSelection => {
+                            if let Some((line, col)) = self.pos_to_line_col(pos, bounds) {
+                                (
+                                    canvas::event::Status::Captured,
+                                    Some(Message::DragTo { line, col }),
+                                )
+                            } else {
+                                (canvas::event::Status::Captured, None)
+                            }
                         }
                     };
                 }
@@ -1459,26 +1865,31 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
             }
 
             let full_content = self.editor.line_display(vrow.line_idx).unwrap_or_default();
-            let chars: Vec<char> = full_content.chars().collect();
+            let raw_chars: Vec<char> = full_content.chars().collect();
+            let expanded = expand_tabs(&raw_chars);
 
             let (seg_start, seg_end) = if self.word_wrap {
                 (
-                    vrow.start_col.min(chars.len()),
-                    vrow.end_col.min(chars.len()),
+                    vrow.start_vcol.min(expanded.len()),
+                    vrow.end_vcol.min(expanded.len()),
                 )
             } else {
-                let s = self.scroll_x.min(chars.len());
-                let e = (s + vis_cols + 2).min(chars.len());
+                let s = self.scroll_x.min(expanded.len());
+                let e = (s + vis_cols + 2).min(expanded.len());
                 (s, e)
             };
 
             for &((ml, mc_start), (ml_end, mc_end)) in &search_matches {
                 if vrow.line_idx >= ml && vrow.line_idx <= ml_end {
-                    let m_from = if vrow.line_idx == ml { mc_start } else { 0 };
-                    let m_to = if vrow.line_idx == ml_end {
-                        mc_end
+                    let m_from = if vrow.line_idx == ml {
+                        char_col_to_visual_col(&raw_chars, mc_start)
                     } else {
-                        chars.len()
+                        0
+                    };
+                    let m_to = if vrow.line_idx == ml_end {
+                        char_col_to_visual_col(&raw_chars, mc_end)
+                    } else {
+                        expanded.len()
                     };
                     let vis_from = m_from.max(seg_start);
                     let vis_to = m_to.min(seg_end);
@@ -1499,11 +1910,15 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
                 && vrow.line_idx >= sl
                 && vrow.line_idx <= el
             {
-                let s_from = if vrow.line_idx == sl { sc } else { 0 };
-                let s_to = if vrow.line_idx == el {
-                    ec
+                let s_from = if vrow.line_idx == sl {
+                    char_col_to_visual_col(&raw_chars, sc)
                 } else {
-                    chars.len() + 1
+                    0
+                };
+                let s_to = if vrow.line_idx == el {
+                    char_col_to_visual_col(&raw_chars, ec)
+                } else {
+                    expanded.len() + 1
                 };
                 let vis_from = s_from.max(seg_start);
                 let vis_to = s_to.min(seg_end.max(seg_start + vis_cols));
@@ -1530,7 +1945,7 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
                 });
             }
 
-            let visible_text: String = chars[seg_start..seg_end].iter().collect();
+            let visible_text: String = expanded[seg_start..seg_end].iter().collect();
             frame.fill_text(Text {
                 content: visible_text,
                 position: Point::new(text_x, y + 2.0),
@@ -1540,21 +1955,23 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
                 ..Text::default()
             });
 
-            let caret_in_row = if self.word_wrap {
-                cur_line == vrow.line_idx
-                    && cur_col >= vrow.start_col
-                    && (cur_col < vrow.end_col
-                        || (cur_col == vrow.end_col && vrow.end_col == chars.len()))
-            } else {
-                cur_line == vrow.line_idx && cur_col >= seg_start && cur_col <= seg_start + vis_cols
-            };
-            if caret_in_row {
-                let cx = text_x + (cur_col - seg_start) as f32 * self.char_width;
-                let caret = Path::rectangle(
-                    Point::new(cx, y + 1.0),
-                    Size::new(2.0, self.line_height - 2.0),
-                );
-                frame.fill(&caret, caret_color);
+            if cur_line == vrow.line_idx {
+                let cur_vcol = char_col_to_visual_col(&raw_chars, cur_col);
+                let caret_in_row = if self.word_wrap {
+                    cur_vcol >= vrow.start_vcol
+                        && (cur_vcol < vrow.end_vcol
+                            || (cur_vcol == vrow.end_vcol && vrow.end_vcol == expanded.len()))
+                } else {
+                    cur_vcol >= seg_start && cur_vcol <= seg_start + vis_cols
+                };
+                if caret_in_row {
+                    let cx = text_x + (cur_vcol - seg_start) as f32 * self.char_width;
+                    let caret = Path::rectangle(
+                        Point::new(cx, y + 1.0),
+                        Size::new(2.0, self.line_height - 2.0),
+                    );
+                    frame.fill(&caret, caret_color);
+                }
             }
         }
 
@@ -1588,7 +2005,7 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
                 track_color,
             );
 
-            let max_cols = self.editor.max_line_display_len();
+            let max_cols = self.max_visual_cols();
             if max_cols > vis_cols {
                 let max_scroll_x = max_cols.saturating_sub(vis_cols);
                 let eff_scroll_x = self.scroll_x.min(max_scroll_x);

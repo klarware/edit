@@ -35,6 +35,10 @@ pub enum Command {
     DeleteBackward,
     /// Delete: delete selection if active, otherwise delete one character (or `\r\n`) after cursor.
     DeleteForward,
+    /// Ctrl+Backspace: delete selection if active, otherwise delete from previous word boundary to cursor.
+    DeleteWordBackward,
+    /// Ctrl+Delete: delete selection if active, otherwise delete from cursor to next word boundary.
+    DeleteWordForward,
     /// Delete the entire current line including its line ending.
     DeleteLine,
     /// Move cursor; if `extend_selection` is true, keep the selection anchor fixed.
@@ -42,6 +46,10 @@ pub enum Command {
         motion: Motion,
         extend_selection: bool,
     },
+    /// Select the word (or contiguous token) at 0-based `(line, col)`.
+    SelectWordAt { line: usize, col: usize },
+    /// Select the entire line at 0-based `line` (excluding trailing line break).
+    SelectLineAt { line: usize },
     /// Select the entire document.
     SelectAll,
     /// Collapse selection to the cursor head without moving.

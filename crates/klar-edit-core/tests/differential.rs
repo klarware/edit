@@ -30,11 +30,15 @@ fn arb_command() -> impl Strategy<Value = Command> {
         Just(Command::InsertNewline),
         Just(Command::DeleteBackward),
         Just(Command::DeleteForward),
+        Just(Command::DeleteWordBackward),
+        Just(Command::DeleteWordForward),
         Just(Command::DeleteLine),
         (arb_motion(), any::<bool>()).prop_map(|(motion, extend_selection)| Command::Move {
             motion,
             extend_selection,
         }),
+        (0usize..20, 0usize..40).prop_map(|(line, col)| Command::SelectWordAt { line, col }),
+        (0usize..20).prop_map(|line| Command::SelectLineAt { line }),
         Just(Command::SelectAll),
         Just(Command::ClearSelection),
         (
