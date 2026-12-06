@@ -27,11 +27,11 @@ crossterm = "0.28"
 iced = { version = "0.13", default-features = false, features = ["tiny-skia", "canvas", "advanced"] }
 rfd = "0.15"
 arboard = "3"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", default-features = false, features = ["std", "derive", "help", "usage"] }
 
 [profile.release]
-opt-level = "s"
-lto = "thin"
+opt-level = "z"
+lto = true
 codegen-units = 1
 strip = true
 panic = "abort"

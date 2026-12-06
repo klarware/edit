@@ -134,6 +134,27 @@ enum Message {
     SetScrollX(usize),
 }
 
+enum LazyClipboard {
+    Uninit,
+    Ready(arboard::Clipboard),
+    Disabled,
+}
+
+impl LazyClipboard {
+    fn get_mut(&mut self) -> Option<&mut arboard::Clipboard> {
+        if matches!(self, Self::Uninit) {
+            *self = match arboard::Clipboard::new() {
+                Ok(cb) => Self::Ready(cb),
+                Err(_) => Self::Disabled,
+            };
+        }
+        match self {
+            Self::Ready(cb) => Some(cb),
+            Self::Uninit | Self::Disabled => None,
+        }
+    }
+}
+
 struct GuiApp {
     editor: Editor,
     scroll_y: usize,
@@ -157,7 +178,7 @@ struct GuiApp {
     replace_query: String,
     case_sensitive: bool,
     find_input_id: text_input::Id,
-    clipboard: Option<arboard::Clipboard>,
+    clipboard: LazyClipboard,
 }
 
 impl GuiApp {
@@ -168,7 +189,7 @@ impl GuiApp {
             scroll_x: 0,
             word_wrap: false,
             font_size: BASE_FONT_SIZE,
-            char_width: measure_editor_char_width(BASE_FONT_SIZE),
+            char_width: BASE_FONT_SIZE * 0.60,
             window_size: Size::new(1024.0, 768.0),
             modifiers: Modifiers::empty(),
             open_menu: None,
@@ -185,7 +206,7 @@ impl GuiApp {
             replace_query: String::new(),
             case_sensitive: false,
             find_input_id: text_input::Id::unique(),
-            clipboard: arboard::Clipboard::new().ok(),
+            clipboard: LazyClipboard::Uninit,
         }
     }
 
@@ -467,21 +488,21 @@ impl GuiApp {
             }
             Message::Copy => {
                 if let Some(sel) = self.editor.selected_text()
-                    && let Some(cb) = self.clipboard.as_mut()
+                    && let Some(cb) = self.clipboard.get_mut()
                 {
                     let _ = cb.set_text(sel);
                 }
             }
             Message::Cut => {
                 if let Some(sel) = self.editor.selected_text() {
-                    if let Some(cb) = self.clipboard.as_mut() {
+                    if let Some(cb) = self.clipboard.get_mut() {
                         let _ = cb.set_text(sel);
                     }
                     self.editor.apply(Command::DeleteBackward);
                 }
             }
             Message::Paste => {
-                if let Some(cb) = self.clipboard.as_mut()
+                if let Some(cb) = self.clipboard.get_mut()
                     && let Ok(text) = cb.get_text()
                     && !text.is_empty()
                 {
@@ -2181,7 +2202,7 @@ mod tests {
 
     fn test_gui(text: &str) -> GuiApp {
         let mut app = GuiApp::new(Editor::from_text(text));
-        app.clipboard = None;
+        app.clipboard = LazyClipboard::Disabled;
         app.char_width = 8.0;
         app
     }

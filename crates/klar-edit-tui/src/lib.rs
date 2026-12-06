@@ -45,6 +45,27 @@ struct VisualRow {
     is_first_segment: bool,
 }
 
+enum LazyClipboard {
+    Uninit,
+    Ready(arboard::Clipboard),
+    Disabled,
+}
+
+impl LazyClipboard {
+    fn get_mut(&mut self) -> Option<&mut arboard::Clipboard> {
+        if matches!(self, Self::Uninit) {
+            *self = match arboard::Clipboard::new() {
+                Ok(cb) => Self::Ready(cb),
+                Err(_) => Self::Disabled,
+            };
+        }
+        match self {
+            Self::Ready(cb) => Some(cb),
+            Self::Uninit | Self::Disabled => None,
+        }
+    }
+}
+
 struct TuiApp {
     editor: Editor,
     mode: Mode,
@@ -62,7 +83,7 @@ struct TuiApp {
     status_msg: String,
     yank_buf: String,
     yank_linewise: bool,
-    clipboard: Option<arboard::Clipboard>,
+    clipboard: LazyClipboard,
     should_quit: bool,
 }
 
@@ -85,7 +106,7 @@ impl TuiApp {
             status_msg: String::new(),
             yank_buf: String::new(),
             yank_linewise: false,
-            clipboard: arboard::Clipboard::new().ok(),
+            clipboard: LazyClipboard::Uninit,
             should_quit: false,
         }
     }
@@ -119,13 +140,13 @@ impl TuiApp {
     fn copy_to_clipboard(&mut self, text: String, linewise: bool) {
         self.yank_buf = text.clone();
         self.yank_linewise = linewise;
-        if let Some(cb) = self.clipboard.as_mut() {
+        if let Some(cb) = self.clipboard.get_mut() {
             let _ = cb.set_text(text);
         }
     }
 
     fn paste_text(&mut self) -> (String, bool) {
-        if let Some(cb) = self.clipboard.as_mut()
+        if let Some(cb) = self.clipboard.get_mut()
             && let Ok(text) = cb.get_text()
             && !text.is_empty()
         {
@@ -1343,7 +1364,7 @@ mod tests {
     fn test_app(text: &str) -> TuiApp {
         let mut app = TuiApp::new(Editor::from_text(text));
         // Keep unit tests deterministic and independent of the OS clipboard
-        app.clipboard = None;
+        app.clipboard = LazyClipboard::Disabled;
         app
     }
 
