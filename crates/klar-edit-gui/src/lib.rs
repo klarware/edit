@@ -1,33 +1,64 @@
 use iced::keyboard::{self, Key, Modifiers, key::Named};
 use iced::mouse;
 use iced::widget::canvas::{self, Canvas, Geometry, Path, Program, Text};
-use iced::widget::{button, column, container, horizontal_space, row, text, text_input};
+use iced::widget::{
+    button, column, container, horizontal_rule, horizontal_space, mouse_area, row, stack, text,
+    text_input,
+};
 use iced::{
-    Color, Element, Font, Length, Point, Rectangle, Renderer, Size, Subscription, Task, Theme,
+    Background, Border, Color, Element, Font, Length, Padding, Point, Rectangle, Renderer, Size,
+    Subscription, Task, Theme,
 };
 use klar_edit_core::{Command, Editor, Motion};
 
-const FONT_SIZE: f32 = 15.0;
-const LINE_HEIGHT: f32 = 22.0;
-const CHAR_WIDTH: f32 = 9.0;
-const GUTTER_PADDING: f32 = 14.0;
-const TEXT_PADDING_TOP: f32 = 8.0;
-const SCROLLBAR_SIZE: f32 = 14.0;
+const BASE_FONT_SIZE: f32 = 14.0;
+const MIN_FONT_SIZE: f32 = 10.0;
+const MAX_FONT_SIZE: f32 = 32.0;
+const GUTTER_PADDING: f32 = 10.0;
+const TEXT_PADDING_TOP: f32 = 6.0;
+const SCROLLBAR_SIZE: f32 = 12.0;
 const MIN_THUMB_LEN: f32 = 28.0;
+
+// Theme palette
+const BG_EDITOR: Color = Color::from_rgb(0.118, 0.122, 0.133); // #1E1F22
+const BG_GUTTER: Color = Color::from_rgb(0.141, 0.145, 0.161); // #242529
+const BG_CHROME: Color = Color::from_rgb(0.149, 0.153, 0.169); // #26272B
+const BG_MENU: Color = Color::from_rgb(0.169, 0.176, 0.192); // #2B2D31
+const BG_HOVER: Color = Color::from_rgb(0.235, 0.251, 0.286); // #3C4049
+const BG_ACTIVE: Color = Color::from_rgb(0.200, 0.345, 0.565); // #335890
+const BORDER_SUBTLE: Color = Color::from_rgb(0.220, 0.231, 0.255); // #383B41
+const BORDER_MENU: Color = Color::from_rgb(0.290, 0.306, 0.341); // #4A4E57
+const FG_TEXT: Color = Color::from_rgb(0.902, 0.906, 0.918); // #E6E7EA
+const FG_MUTED: Color = Color::from_rgb(0.600, 0.620, 0.667); // #999EAA
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MenuKind {
+    File,
+    Edit,
+    View,
+}
 
 #[derive(Debug, Clone)]
 enum Message {
     KeyPressed(Key, Modifiers),
+    ToggleMenu(MenuKind),
+    HoverMenu(MenuKind),
+    CloseMenu,
     NewFile,
     OpenFile,
     SaveFile,
     SaveFileAs,
+    ExitApp,
     Copy,
     Cut,
     Paste,
+    SelectAll,
     Undo,
     Redo,
     ToggleWordWrap,
+    ZoomIn,
+    ZoomOut,
+    ZoomReset,
     OpenFind { show_replace: bool },
     CloseFind,
     FindQueryChanged(String),
@@ -49,6 +80,8 @@ struct GuiApp {
     scroll_y: usize,
     scroll_x: usize,
     word_wrap: bool,
+    font_size: f32,
+    open_menu: Option<MenuKind>,
     status_msg: String,
     find_open: bool,
     replace_open: bool,
@@ -66,6 +99,8 @@ impl GuiApp {
             scroll_y: 0,
             scroll_x: 0,
             word_wrap: false,
+            font_size: BASE_FONT_SIZE,
+            open_menu: None,
             status_msg: String::new(),
             find_open: false,
             replace_open: false,
@@ -75,6 +110,14 @@ impl GuiApp {
             case_sensitive: false,
             find_input_id: text_input::Id::unique(),
         }
+    }
+
+    fn line_height(&self) -> f32 {
+        (self.font_size * 1.45).round()
+    }
+
+    fn char_width(&self) -> f32 {
+        self.font_size * 0.60
     }
 
     fn title(&self) -> String {
@@ -106,8 +149,30 @@ impl GuiApp {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
-        self.status_msg.clear();
+        match &message {
+            Message::ToggleMenu(_) | Message::HoverMenu(_) | Message::CloseMenu => {}
+            _ => {
+                self.open_menu = None;
+                self.status_msg.clear();
+            }
+        }
+
         match message {
+            Message::ToggleMenu(kind) => {
+                self.open_menu = if self.open_menu == Some(kind) {
+                    None
+                } else {
+                    Some(kind)
+                };
+            }
+            Message::HoverMenu(kind) => {
+                if self.open_menu.is_some() {
+                    self.open_menu = Some(kind);
+                }
+            }
+            Message::CloseMenu => {
+                self.open_menu = None;
+            }
             Message::KeyPressed(key, modifiers) => {
                 if let Some(task) = self.handle_key(key, modifiers) {
                     return task;
@@ -157,6 +222,9 @@ impl GuiApp {
                     }
                 }
             }
+            Message::ExitApp => {
+                return iced::exit();
+            }
             Message::Copy => {
                 if let Some(sel) = self.editor.selected_text()
                     && let Ok(mut cb) = arboard::Clipboard::new()
@@ -181,6 +249,9 @@ impl GuiApp {
                     self.ensure_cursor_visible(26, 70);
                 }
             }
+            Message::SelectAll => {
+                self.editor.apply(Command::SelectAll);
+            }
             Message::Undo => {
                 self.editor.apply(Command::Undo);
                 self.ensure_cursor_visible(26, 70);
@@ -194,6 +265,15 @@ impl GuiApp {
                 self.scroll_x = 0;
                 self.scroll_y = 0;
                 self.ensure_cursor_visible(26, 70);
+            }
+            Message::ZoomIn => {
+                self.font_size = (self.font_size + 2.0).min(MAX_FONT_SIZE);
+            }
+            Message::ZoomOut => {
+                self.font_size = (self.font_size - 2.0).max(MIN_FONT_SIZE);
+            }
+            Message::ZoomReset => {
+                self.font_size = BASE_FONT_SIZE;
             }
             Message::OpenFind { show_replace } => {
                 self.find_open = true;
@@ -317,6 +397,7 @@ impl GuiApp {
                 "h" => return Some(self.update(Message::OpenFind { show_replace: true })),
                 "n" => return Some(self.update(Message::NewFile)),
                 "o" => return Some(self.update(Message::OpenFile)),
+                "q" => return Some(self.update(Message::ExitApp)),
                 "s" => {
                     let msg = if shift {
                         Message::SaveFileAs
@@ -325,11 +406,13 @@ impl GuiApp {
                     };
                     return Some(self.update(msg));
                 }
+                "+" | "=" => return Some(self.update(Message::ZoomIn)),
+                "-" => return Some(self.update(Message::ZoomOut)),
+                "0" => return Some(self.update(Message::ZoomReset)),
                 _ => {}
             }
         }
 
-        // When typing inside the Find/Replace text inputs, only intercept Esc/F3
         if self.find_focused {
             if let Key::Named(Named::Escape) = key {
                 return Some(self.update(Message::CloseFind));
@@ -378,6 +461,10 @@ impl GuiApp {
                 Named::Tab => self.editor.apply(Command::InsertChar('\t')),
                 Named::Space => self.editor.apply(Command::InsertChar(' ')),
                 Named::Escape => {
+                    if self.open_menu.is_some() {
+                        self.open_menu = None;
+                        return None;
+                    }
                     if self.find_open {
                         return Some(self.update(Message::CloseFind));
                     }
@@ -458,32 +545,147 @@ impl GuiApp {
         keyboard::on_key_press(|key, modifiers| Some(Message::KeyPressed(key, modifiers)))
     }
 
-    fn view(&self) -> Element<'_, Message> {
-        let wrap_label = if self.word_wrap {
-            "Wrap: On"
-        } else {
-            "Wrap: Off"
+    fn menu_bar_button(&self, label: &'static str, kind: MenuKind) -> Element<'_, Message> {
+        let active = self.open_menu == Some(kind);
+        let btn = button(text(label).size(12))
+            .padding([3, 10])
+            .style(move |_theme, status| {
+                let bg = if active {
+                    BG_HOVER
+                } else {
+                    match status {
+                        button::Status::Hovered | button::Status::Pressed => BG_HOVER,
+                        _ => Color::TRANSPARENT,
+                    }
+                };
+                button::Style {
+                    background: Some(Background::Color(bg)),
+                    text_color: FG_TEXT,
+                    border: Border::default(),
+                    ..button::Style::default()
+                }
+            })
+            .on_press(Message::ToggleMenu(kind));
+
+        mouse_area(btn).on_enter(Message::HoverMenu(kind)).into()
+    }
+
+    fn menu_dropdown(&self, kind: MenuKind) -> Element<'_, Message> {
+        let (left_offset, items): (f32, Vec<Element<'_, Message>>) = match kind {
+            MenuKind::File => (
+                4.0,
+                vec![
+                    menu_item("New", "Ctrl+N", Message::NewFile),
+                    menu_item("Open...", "Ctrl+O", Message::OpenFile),
+                    menu_item("Save", "Ctrl+S", Message::SaveFile),
+                    menu_item("Save As...", "Ctrl+Shift+S", Message::SaveFileAs),
+                    menu_divider(),
+                    menu_item("Exit", "Ctrl+Q", Message::ExitApp),
+                ],
+            ),
+            MenuKind::Edit => (
+                44.0,
+                vec![
+                    menu_item("Undo", "Ctrl+Z", Message::Undo),
+                    menu_item("Redo", "Ctrl+Y", Message::Redo),
+                    menu_divider(),
+                    menu_item("Cut", "Ctrl+X", Message::Cut),
+                    menu_item("Copy", "Ctrl+C", Message::Copy),
+                    menu_item("Paste", "Ctrl+V", Message::Paste),
+                    menu_item("Select All", "Ctrl+A", Message::SelectAll),
+                    menu_divider(),
+                    menu_item(
+                        "Find...",
+                        "Ctrl+F",
+                        Message::OpenFind {
+                            show_replace: false,
+                        },
+                    ),
+                    menu_item(
+                        "Replace...",
+                        "Ctrl+H",
+                        Message::OpenFind { show_replace: true },
+                    ),
+                ],
+            ),
+            MenuKind::View => (
+                86.0,
+                vec![
+                    menu_item(
+                        if self.word_wrap {
+                            "✓ Word Wrap"
+                        } else {
+                            "   Word Wrap"
+                        },
+                        "Alt+Z",
+                        Message::ToggleWordWrap,
+                    ),
+                    menu_divider(),
+                    menu_item("Zoom In", "Ctrl++", Message::ZoomIn),
+                    menu_item("Zoom Out", "Ctrl+-", Message::ZoomOut),
+                    menu_item("Reset Zoom", "Ctrl+0", Message::ZoomReset),
+                ],
+            ),
         };
 
-        let toolbar = container(
-            row![
-                button(text("New").size(13)).on_press(Message::NewFile),
-                button(text("Open").size(13)).on_press(Message::OpenFile),
-                button(text("Save").size(13)).on_press(Message::SaveFile),
-                button(text("Save As").size(13)).on_press(Message::SaveFileAs),
-                button(text("Undo").size(13)).on_press(Message::Undo),
-                button(text("Redo").size(13)).on_press(Message::Redo),
-                button(text("Find").size(13)).on_press(Message::OpenFind { show_replace: true }),
-                button(text(wrap_label).size(13)).on_press(Message::ToggleWordWrap),
-                horizontal_space(),
-                text(&self.status_msg).size(13),
-            ]
-            .spacing(6)
-            .padding([4, 8]),
-        )
-        .width(Length::Fill);
+        let panel = container(column(items).spacing(1))
+            .width(Length::Fixed(215.0))
+            .padding(Padding::from([4, 4]))
+            .style(|_theme| container::Style {
+                background: Some(Background::Color(BG_MENU)),
+                border: Border {
+                    color: BORDER_MENU,
+                    width: 1.0,
+                    radius: 3.0.into(),
+                },
+                ..container::Style::default()
+            });
 
-        let mut layout_col = column![toolbar].width(Length::Fill).height(Length::Fill);
+        // Transparent backdrop closes menu on click outside; panel sits on top-left at menu offset
+        let backdrop = mouse_area(
+            container(horizontal_space())
+                .width(Length::Fill)
+                .height(Length::Fill),
+        )
+        .on_press(Message::CloseMenu);
+
+        let positioned_panel = container(panel)
+            .padding(Padding {
+                top: 0.0,
+                right: 0.0,
+                bottom: 0.0,
+                left: left_offset,
+            })
+            .width(Length::Fill)
+            .height(Length::Fill);
+
+        stack![backdrop, positioned_panel].into()
+    }
+
+    fn view(&self) -> Element<'_, Message> {
+        let menu_bar = container(
+            row![
+                self.menu_bar_button("File", MenuKind::File),
+                self.menu_bar_button("Edit", MenuKind::Edit),
+                self.menu_bar_button("View", MenuKind::View),
+                horizontal_space(),
+                text(&self.status_msg).size(11).color(FG_MUTED),
+            ]
+            .spacing(2)
+            .padding([2, 6]),
+        )
+        .width(Length::Fill)
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(BG_CHROME)),
+            border: Border {
+                color: BORDER_SUBTLE,
+                width: 0.0,
+                radius: 0.0.into(),
+            },
+            ..container::Style::default()
+        });
+
+        let mut body_col = column![].width(Length::Fill).height(Length::Fill);
 
         if self.find_open {
             let match_count = if self.find_query.is_empty() {
@@ -495,41 +697,62 @@ impl GuiApp {
                     .len();
                 format!("{n} match(es)")
             };
-            let case_label = if self.case_sensitive { "Aa: On" } else { "Aa" };
 
             let find_row = row![
-                text_input("Find...", &self.find_query)
+                text_input("Find", &self.find_query)
                     .id(self.find_input_id.clone())
                     .on_input(Message::FindQueryChanged)
                     .on_submit(Message::FindNext)
-                    .width(Length::Fixed(240.0))
-                    .size(13),
-                button(text("Prev").size(13)).on_press(Message::FindPrev),
-                button(text("Next").size(13)).on_press(Message::FindNext),
-                button(text(case_label).size(13)).on_press(Message::ToggleCaseSensitive),
-                text(match_count).size(12),
+                    .padding([3, 6])
+                    .width(Length::Fixed(220.0))
+                    .size(12),
+                flat_button("Prev", false, Message::FindPrev),
+                flat_button("Next", false, Message::FindNext),
+                flat_button("Aa", self.case_sensitive, Message::ToggleCaseSensitive),
+                text(match_count).size(11).color(FG_MUTED),
                 horizontal_space(),
-                button(text("×").size(13)).on_press(Message::CloseFind),
+                flat_button("×", false, Message::CloseFind),
             ]
-            .spacing(6)
+            .spacing(4)
             .padding([4, 8]);
 
-            layout_col = layout_col.push(find_row);
+            let mut find_box = column![find_row].spacing(3);
 
             if self.replace_open {
                 let replace_row = row![
-                    text_input("Replace with...", &self.replace_query)
+                    text_input("Replace", &self.replace_query)
                         .on_input(Message::ReplaceQueryChanged)
                         .on_submit(Message::ReplaceCurrent)
-                        .width(Length::Fixed(240.0))
-                        .size(13),
-                    button(text("Replace").size(13)).on_press(Message::ReplaceCurrent),
-                    button(text("Replace All").size(13)).on_press(Message::ReplaceAll),
+                        .padding([3, 6])
+                        .width(Length::Fixed(220.0))
+                        .size(12),
+                    flat_button("Replace", false, Message::ReplaceCurrent),
+                    flat_button("All", false, Message::ReplaceAll),
                 ]
-                .spacing(6)
-                .padding([2, 8]);
-                layout_col = layout_col.push(replace_row);
+                .spacing(4)
+                .padding([0, 8]);
+                find_box = find_box.push(replace_row);
             }
+
+            let find_panel = container(find_box)
+                .padding(Padding {
+                    top: 2.0,
+                    right: 0.0,
+                    bottom: 4.0,
+                    left: 0.0,
+                })
+                .width(Length::Fill)
+                .style(|_theme| container::Style {
+                    background: Some(Background::Color(BG_MENU)),
+                    border: Border {
+                        color: BORDER_SUBTLE,
+                        width: 1.0,
+                        radius: 0.0.into(),
+                    },
+                    ..container::Style::default()
+                });
+
+            body_col = body_col.push(find_panel);
         }
 
         let canvas_view = Canvas::new(EditorCanvas {
@@ -537,6 +760,9 @@ impl GuiApp {
             scroll_y: self.scroll_y,
             scroll_x: self.scroll_x,
             word_wrap: self.word_wrap,
+            font_size: self.font_size,
+            line_height: self.line_height(),
+            char_width: self.char_width(),
             highlight_query: if self.find_open && !self.find_query.is_empty() {
                 Some((&self.find_query, self.case_sensitive))
             } else {
@@ -546,38 +772,120 @@ impl GuiApp {
         .width(Length::Fill)
         .height(Length::Fill);
 
+        body_col = body_col.push(canvas_view);
+
+        let editor_area: Element<'_, Message> = if let Some(kind) = self.open_menu {
+            stack![body_col, self.menu_dropdown(kind)].into()
+        } else {
+            body_col.into()
+        };
+
         let (line, col) = self.editor.cursor_line_col();
         let file_label = self
             .editor
             .path()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "Untitled".to_owned());
-        let dirty = if self.editor.is_dirty() {
-            " • Modified"
-        } else {
-            ""
-        };
+        let dirty = if self.editor.is_dirty() { " •" } else { "" };
+        let zoom_pct = ((self.font_size / BASE_FONT_SIZE) * 100.0).round() as u32;
 
         let status_bar = container(
             row![
-                text(format!("{file_label}{dirty}")).size(12),
+                text(format!("{file_label}{dirty}"))
+                    .size(11)
+                    .color(FG_MUTED),
                 horizontal_space(),
                 text(format!(
-                    "{}  |  {}  |  {}  |  Ln {}, Col {}",
-                    if self.word_wrap { "Wrap" } else { "No Wrap" },
-                    self.editor.encoding().label(),
-                    self.editor.line_ending().label(),
+                    "Ln {}, Col {}   |   {zoom_pct}%   |   {}   |   {}   |   {}",
                     line + 1,
-                    col + 1
+                    col + 1,
+                    if self.word_wrap { "Wrap" } else { "No Wrap" },
+                    self.editor.line_ending().label(),
+                    self.editor.encoding().label(),
                 ))
-                .size(12),
+                .size(11)
+                .color(FG_MUTED),
             ]
-            .padding([4, 10]),
+            .padding([3, 10]),
         )
-        .width(Length::Fill);
+        .width(Length::Fill)
+        .style(|_theme| container::Style {
+            background: Some(Background::Color(BG_CHROME)),
+            ..container::Style::default()
+        });
 
-        layout_col.push(canvas_view).push(status_bar).into()
+        column![
+            menu_bar,
+            horizontal_rule(1),
+            editor_area,
+            horizontal_rule(1),
+            status_bar
+        ]
+        .width(Length::Fill)
+        .height(Length::Fill)
+        .into()
     }
+}
+
+fn menu_item<'a>(label: &'a str, shortcut: &'a str, msg: Message) -> Element<'a, Message> {
+    button(
+        row![
+            text(label).size(12).color(FG_TEXT),
+            horizontal_space(),
+            text(shortcut).size(11).color(FG_MUTED),
+        ]
+        .width(Length::Fill),
+    )
+    .width(Length::Fill)
+    .padding([4, 10])
+    .style(|_theme, status| {
+        let bg = match status {
+            button::Status::Hovered | button::Status::Pressed => BG_HOVER,
+            _ => Color::TRANSPARENT,
+        };
+        button::Style {
+            background: Some(Background::Color(bg)),
+            text_color: FG_TEXT,
+            border: Border {
+                radius: 2.0.into(),
+                ..Border::default()
+            },
+            ..button::Style::default()
+        }
+    })
+    .on_press(msg)
+    .into()
+}
+
+fn menu_divider<'a>() -> Element<'a, Message> {
+    container(horizontal_rule(1)).padding([3, 6]).into()
+}
+
+fn flat_button<'a>(label: &'a str, toggled: bool, msg: Message) -> Element<'a, Message> {
+    button(text(label).size(12))
+        .padding([3, 8])
+        .style(move |_theme, status| {
+            let bg = if toggled {
+                BG_ACTIVE
+            } else {
+                match status {
+                    button::Status::Hovered | button::Status::Pressed => BG_HOVER,
+                    _ => BG_CHROME,
+                }
+            };
+            button::Style {
+                background: Some(Background::Color(bg)),
+                text_color: FG_TEXT,
+                border: Border {
+                    color: BORDER_SUBTLE,
+                    width: 1.0,
+                    radius: 2.0.into(),
+                },
+                ..button::Style::default()
+            }
+        })
+        .on_press(msg)
+        .into()
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -604,30 +912,35 @@ struct EditorCanvas<'a> {
     scroll_y: usize,
     scroll_x: usize,
     word_wrap: bool,
+    font_size: f32,
+    line_height: f32,
+    char_width: f32,
     highlight_query: Option<(&'a str, bool)>,
 }
 
 impl<'a> EditorCanvas<'a> {
     fn gutter_width(&self) -> f32 {
         let digits = self.editor.len_lines().max(1).to_string().len().max(3);
-        digits as f32 * CHAR_WIDTH + GUTTER_PADDING * 2.0
+        digits as f32 * self.char_width + GUTTER_PADDING * 2.0
     }
 
     fn text_area_width(&self, bounds: Rectangle) -> f32 {
-        (bounds.width - self.gutter_width() - SCROLLBAR_SIZE - 12.0).max(CHAR_WIDTH * 8.0)
+        (bounds.width - self.gutter_width() - SCROLLBAR_SIZE - 12.0).max(self.char_width * 8.0)
     }
 
     fn text_area_height(&self, bounds: Rectangle) -> f32 {
         let h_bar = if self.word_wrap { 0.0 } else { SCROLLBAR_SIZE };
-        (bounds.height - h_bar).max(LINE_HEIGHT)
+        (bounds.height - h_bar).max(self.line_height)
     }
 
     fn cols_per_row(&self, bounds: Rectangle) -> usize {
-        (self.text_area_width(bounds) / CHAR_WIDTH).floor().max(8.0) as usize
+        (self.text_area_width(bounds) / self.char_width)
+            .floor()
+            .max(8.0) as usize
     }
 
     fn visible_rows(&self, bounds: Rectangle) -> usize {
-        ((self.text_area_height(bounds) - TEXT_PADDING_TOP) / LINE_HEIGHT)
+        ((self.text_area_height(bounds) - TEXT_PADDING_TOP) / self.line_height)
             .floor()
             .max(1.0) as usize
     }
@@ -652,14 +965,12 @@ impl<'a> EditorCanvas<'a> {
                 while start < chars.len() {
                     let limit = (start + max_cols).min(chars.len());
                     let mut end = limit;
-                    if limit < chars.len() {
-                        // Prefer breaking at last whitespace within the wrap width
-                        if let Some(rel) =
+                    if limit < chars.len()
+                        && let Some(rel) =
                             chars[start..limit].iter().rposition(|c| c.is_whitespace())
-                            && rel > 0
-                        {
-                            end = start + rel + 1;
-                        }
+                        && rel > 0
+                    {
+                        end = start + rel + 1;
                     }
                     rows.push(VisualRow {
                         line_idx,
@@ -757,11 +1068,11 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
                     let rows = self.build_visual_rows(bounds);
                     let max_scroll = rows.len().saturating_sub(1);
                     let eff_scroll_y = self.scroll_y.min(max_scroll);
-                    let rel_row = ((pos.y - TEXT_PADDING_TOP).max(0.0) / LINE_HEIGHT) as usize;
+                    let rel_row = ((pos.y - TEXT_PADDING_TOP).max(0.0) / self.line_height) as usize;
                     let vrow_idx = (eff_scroll_y + rel_row).min(rows.len().saturating_sub(1));
                     if let Some(vrow) = rows.get(vrow_idx) {
                         let text_x = (pos.x - self.gutter_width() - 8.0).max(0.0);
-                        let col_in_view = (text_x / CHAR_WIDTH).round() as usize;
+                        let col_in_view = (text_x / self.char_width).round() as usize;
                         let col = if self.word_wrap {
                             (vrow.start_col + col_in_view).min(vrow.end_col)
                         } else {
@@ -813,8 +1124,8 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
                         (-(x.round() as isize) * 4, -(y.round() as isize) * 3)
                     }
                     mouse::ScrollDelta::Pixels { x, y } => (
-                        -(x / CHAR_WIDTH).round() as isize,
-                        -(y / LINE_HEIGHT).round() as isize,
+                        -(x / self.char_width).round() as isize,
+                        -(y / self.line_height).round() as isize,
                     ),
                 };
                 if dx != 0 && !self.word_wrap {
@@ -845,23 +1156,20 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
     ) -> Vec<Geometry> {
         let mut frame = canvas::Frame::new(renderer, bounds.size());
 
-        let bg = Color::from_rgb8(0x1E, 0x1F, 0x22);
-        let gutter_bg = Color::from_rgb8(0x25, 0x26, 0x2A);
-        let fg = Color::from_rgb8(0xE6, 0xE6, 0xE6);
-        let gutter_fg = Color::from_rgb8(0x78, 0x7C, 0x85);
+        let gutter_fg = Color::from_rgb8(0x6E, 0x73, 0x7D);
         let sel_bg = Color::from_rgb8(0x2E, 0x5B, 0x99);
         let match_bg = Color::from_rgb8(0x6E, 0x52, 0x1E);
         let caret_color = Color::from_rgb8(0xFF, 0xFF, 0xFF);
-        let track_color = Color::from_rgb8(0x28, 0x2A, 0x2E);
-        let thumb_color = Color::from_rgb8(0x5A, 0x5E, 0x68);
+        let track_color = Color::from_rgb8(0x24, 0x26, 0x2A);
+        let thumb_color = Color::from_rgb8(0x52, 0x56, 0x60);
 
         let gutter_w = self.gutter_width();
         let text_h = self.text_area_height(bounds);
         let text_x = gutter_w + 8.0;
         let vis_cols = self.cols_per_row(bounds);
 
-        frame.fill_rectangle(Point::ORIGIN, bounds.size(), bg);
-        frame.fill_rectangle(Point::ORIGIN, Size::new(gutter_w, text_h), gutter_bg);
+        frame.fill_rectangle(Point::ORIGIN, bounds.size(), BG_EDITOR);
+        frame.fill_rectangle(Point::ORIGIN, Size::new(gutter_w, text_h), BG_GUTTER);
 
         let rows = self.build_visual_rows(bounds);
         let vis_rows = self.visible_rows(bounds);
@@ -878,7 +1186,6 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
             ))
         };
 
-        // Precompute search matches in (line, start_col, end_col) for visible highlighting
         let search_matches: Vec<((usize, usize), (usize, usize))> = self
             .highlight_query
             .map(|(q, cs)| {
@@ -902,7 +1209,7 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
             let Some(vrow) = rows.get(vrow_idx) else {
                 break;
             };
-            let y = TEXT_PADDING_TOP + screen_row as f32 * LINE_HEIGHT;
+            let y = TEXT_PADDING_TOP + screen_row as f32 * self.line_height;
             if y >= text_h {
                 break;
             }
@@ -921,7 +1228,6 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
                 (s, e)
             };
 
-            // Search match highlights
             for &((ml, mc_start), (ml_end, mc_end)) in &search_matches {
                 if vrow.line_idx >= ml && vrow.line_idx <= ml_end {
                     let m_from = if vrow.line_idx == ml { mc_start } else { 0 };
@@ -934,15 +1240,17 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
                     let vis_to = m_to.min(seg_end);
                     if vis_to > vis_from {
                         frame.fill_rectangle(
-                            Point::new(text_x + (vis_from - seg_start) as f32 * CHAR_WIDTH, y),
-                            Size::new((vis_to - vis_from) as f32 * CHAR_WIDTH, LINE_HEIGHT),
+                            Point::new(text_x + (vis_from - seg_start) as f32 * self.char_width, y),
+                            Size::new(
+                                (vis_to - vis_from) as f32 * self.char_width,
+                                self.line_height,
+                            ),
                             match_bg,
                         );
                     }
                 }
             }
 
-            // Selection highlight
             if let Some(((sl, sc), (el, ec))) = sel_bounds
                 && vrow.line_idx >= sl
                 && vrow.line_idx <= el
@@ -957,37 +1265,37 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
                 let vis_to = s_to.min(seg_end.max(seg_start + vis_cols));
                 if vis_to > vis_from {
                     frame.fill_rectangle(
-                        Point::new(text_x + (vis_from - seg_start) as f32 * CHAR_WIDTH, y),
-                        Size::new((vis_to - vis_from) as f32 * CHAR_WIDTH, LINE_HEIGHT),
+                        Point::new(text_x + (vis_from - seg_start) as f32 * self.char_width, y),
+                        Size::new(
+                            (vis_to - vis_from) as f32 * self.char_width,
+                            self.line_height,
+                        ),
                         sel_bg,
                     );
                 }
             }
 
-            // Line number (only on first segment of a wrapped line)
             if vrow.is_first_segment {
                 frame.fill_text(Text {
                     content: format!("{}", vrow.line_idx + 1),
                     position: Point::new(GUTTER_PADDING * 0.6, y + 2.0),
                     color: gutter_fg,
-                    size: FONT_SIZE.into(),
+                    size: self.font_size.into(),
                     font: Font::MONOSPACE,
                     ..Text::default()
                 });
             }
 
-            // Visible text slice
             let visible_text: String = chars[seg_start..seg_end].iter().collect();
             frame.fill_text(Text {
                 content: visible_text,
                 position: Point::new(text_x, y + 2.0),
-                color: fg,
-                size: FONT_SIZE.into(),
+                color: FG_TEXT,
+                size: self.font_size.into(),
                 font: Font::MONOSPACE,
                 ..Text::default()
             });
 
-            // Caret on this visual row
             let caret_in_row = if self.word_wrap {
                 cur_line == vrow.line_idx
                     && cur_col >= vrow.start_col
@@ -997,9 +1305,11 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
                 cur_line == vrow.line_idx && cur_col >= seg_start && cur_col <= seg_start + vis_cols
             };
             if caret_in_row {
-                let cx = text_x + (cur_col - seg_start) as f32 * CHAR_WIDTH;
-                let caret =
-                    Path::rectangle(Point::new(cx, y + 1.0), Size::new(2.0, LINE_HEIGHT - 2.0));
+                let cx = text_x + (cur_col - seg_start) as f32 * self.char_width;
+                let caret = Path::rectangle(
+                    Point::new(cx, y + 1.0),
+                    Size::new(2.0, self.line_height - 2.0),
+                );
                 frame.fill(&caret, caret_color);
             }
         }
@@ -1019,14 +1329,13 @@ impl<'a> Program<Message> for EditorCanvas<'a> {
             );
         }
 
-        // Horizontal scrollbar (when word wrap is off)
+        // Horizontal scrollbar
         if !self.word_wrap {
             let hbar = self.hbar_rect(bounds);
-            // Bottom-left gutter corner & bottom-right scrollbar corner
             frame.fill_rectangle(
                 Point::new(0.0, hbar.y),
                 Size::new(gutter_w, SCROLLBAR_SIZE),
-                gutter_bg,
+                BG_GUTTER,
             );
             frame.fill_rectangle(Point::new(hbar.x, hbar.y), hbar.size(), track_color);
             frame.fill_rectangle(
